@@ -1,10 +1,17 @@
 name: CI
 
+# Prose runs nothing here: no check reads it. AGENTS.md and CLAUDE.md stay in, for `just agents-check`.
+# If a branch rule ever requires these jobs, a skipped run leaves the PR pending: drop the filter then.
 on:
   push:
     branches: [main]
+    paths-ignore: &prose
+      - docs/**
+      - GLOSSARY.md
+      - README.md
   pull_request:
     branches: [main]
+    paths-ignore: *prose
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
