@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// Info is what a narinfo says of one store path, as far as a sweep needs it.
+// Info is what a narinfo says of one store path, as far as a push and a sweep need it.
 type Info struct {
 	StorePath string
 	// URL is the key of the path's NAR, relative to the cache.

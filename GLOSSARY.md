@@ -2,7 +2,7 @@
 
 **Cache**: the bucket, laid out as a Nix binary cache.
 
-**Push**: one CI job copying the closures it built into the cache.
+**Push**: one CI job declaring roots, and copying into the cache the closures it does not hold yet.
 _Avoid_: upload, publish.
 
 **Root**: a store path a push declares live.

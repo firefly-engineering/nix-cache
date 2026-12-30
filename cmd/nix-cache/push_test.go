@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -234,7 +236,6 @@ func TestSweepAfterTwoPushes(t *testing.T) {
 			t.Fatalf("push of %s: status %d, stderr %q", commit, status, errw)
 		}
 	}
-	rootsOf2 := "roots/o/r/refs/heads/main/2-job"
 	c.AgeObject(rootsOf1, 60*day)
 	c.AgeObject(rootsOf2, 50*day)
 	c.Age(50*day, shared, older, newer)
@@ -252,6 +253,153 @@ func TestSweepAfterTwoPushes(t *testing.T) {
 		t.Error("the newer roots file is gone")
 	}
 	c.CheckFetches(newer)
+}
+
+const rootsOf2 = "roots/o/r/refs/heads/main/2-job"
+
+func TestPushOfACachedRootNeedsNoLocalPath(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dep := c.Build("dep", "dep")
+	cached, built := c.Build("cached", "cached", dep), c.Build("built", "built")
+	if status, _, errw := runIn(t, pushSystem(t, c, cached), pushArgs(c.Dir, "1")); status != 0 {
+		t.Fatalf("first push: status %d, stderr %q", status, errw)
+	}
+	c.Forget(cached, dep)
+	roots := cached + "\n" + built + "\n"
+	status, out, errw := runIn(t, pushSystem(t, c, roots), pushArgs(c.Dir, "2"))
+	if status != 0 || !strings.Contains(out, "pushed: 2 roots") || !strings.Contains(errw, "1 of 2 roots") {
+		t.Fatalf("status %d, stdout %q, stderr %q", status, out, errw)
+	}
+	if got := readObject(t, c, rootsOf2); got != roots {
+		t.Errorf("the roots file holds %q, want %q", got, roots)
+	}
+	c.CheckFetches(built)
+
+	// The second roots file alone keeps the closure that was not copied.
+	c.Remove(rootsOf1)
+	c.AgeObject(rootsOf2, 50*day)
+	c.Age(50*day, dep, cached, built)
+	if status, _, errw := sweepCache(t, c, "--wait=0s", c.Dir); status != 0 {
+		t.Fatalf("sweep: status %d, stderr %q", status, errw)
+	}
+	c.CheckFetches(cached)
+}
+
+func TestPushCopiesARootWhoseClosureHasAHole(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	deep := c.Build("deep", "deep")
+	dep := c.Build("dep", "dep", deep)
+	root := c.Build("root", "root", dep)
+	if status, _, errw := runIn(t, pushSystem(t, c, root), pushArgs(c.Dir, "1")); status != 0 {
+		t.Fatalf("first push: status %d, stderr %q", status, errw)
+	}
+	c.Remove(c.Narinfo(deep)) // as a sweep that stopped partway does
+	if status, _, errw := runIn(t, pushSystem(t, c, root), pushArgs(c.Dir, "2")); status != 0 {
+		t.Fatalf("second push: status %d, stderr %q", status, errw)
+	}
+	c.CheckFetches(root)
+}
+
+func TestPushFetchesARootFromASubstituter(t *testing.T) {
+	t.Parallel()
+	c, substituter := cachetest.New(t), cachetest.New(t)
+	root := substituter.Add("root", "root", substituter.Add("dep", "dep"))
+	sys := pushSystem(t, c, root)
+	sys.environ = append(sys.environ,
+		"NIX_CONFIG=experimental-features = nix-command\nsubstituters = file://"+substituter.Dir+"?trusted=1")
+	if status, _, errw := runIn(t, sys, pushArgs(c.Dir, "1")); status != 0 {
+		t.Fatalf("status %d, stderr %q", status, errw)
+	}
+	c.CheckFetches(root)
+}
+
+func TestPushOfARootThatIsNowhere(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	root := c.Build("root", "root")
+	c.Forget(root)
+	status, out, errw := runIn(t, pushSystem(t, c, root), pushArgs(c.Dir, "1"))
+	if status != 1 || out != "" || !strings.Contains(errw, root) {
+		t.Errorf("status %d, stdout %q, stderr %q", status, out, errw)
+	}
+	if c.Has("locks/push/run-1") || !c.Has(rootsOf1) {
+		t.Error("the push left its lock, or no roots file")
+	}
+}
+
+func TestPushStopsAtANarinfoItCannotRead(t *testing.T) {
+	t.Parallel()
+	for name, spoil := range map[string]func(file string) error{
+		"cut short": func(file string) error { return os.WriteFile(file, []byte("StorePath: "), 0o600) },
+		"unreadable": func(file string) error {
+			return errors.Join(os.Remove(file), os.Mkdir(file, 0o700))
+		},
+		"of another path": func(file string) error {
+			data, err := os.ReadFile(file) //nolint:gosec // the test's own file
+			return errors.Join(err, os.WriteFile(file, bytes.Replace(data, []byte("-dep\n"), []byte("-other\n"), 1), 0o600))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := cachetest.New(t)
+			dep := c.Add("dep", "dep")
+			root, narinfo := c.Add("root", "root", dep), c.Narinfo(dep)
+			if err := spoil(filepath.Join(c.Dir, narinfo)); err != nil {
+				t.Fatal(err)
+			}
+			nix := fakeNix(t, "echo Nix ran")
+			status, out, errw := runIn(t, pushSystem(t, c, root), pushArgs(c.Dir, "1", "--nix", nix))
+			if status != 1 || out != "" || !strings.Contains(errw, narinfo) || strings.Contains(errw, "Nix ran") {
+				t.Errorf("status %d, stdout %q, stderr %q", status, out, errw)
+			}
+			if c.Has("locks/push/run-1") {
+				t.Error("the push left its lock")
+			}
+		})
+	}
+}
+
+func TestPushLooksInTheCacheUnderItsLock(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var requests []string
+	bucket := cachetest.NewBucket(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requests = append(requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/cache/"))
+			mu.Unlock()
+			next.ServeHTTP(w, r)
+		})
+	})
+	c := cachetest.New(t)
+	root := c.Add("root", "root")
+	st := storage.NewS3(bucket.Config)
+	if err := st.Write(t.Context(), c.Narinfo(root), []byte(readObject(t, c, c.Narinfo(root)))); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	requests = nil
+	mu.Unlock()
+
+	sys := withVar(withVar(pushSystem(t, c, root), "AWS_ACCESS_KEY_ID", "id"), "AWS_SECRET_ACCESS_KEY", "secret")
+	to := "s3://" + bucket.Config.Bucket + "?region=auto&endpoint=" + url.QueryEscape(bucket.Config.Endpoint)
+	if status, _, errw := runIn(t, sys, pushArgs(to, "1", "--nix", fakeNix(t, "exit 1"))); status != 0 {
+		t.Fatalf("status %d, stderr %q", status, errw)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	at := -1
+	for _, want := range []string{
+		"PUT locks/push/run-1", "PUT " + rootsOf1, "GET " + c.Narinfo(root), "DELETE locks/push/run-1",
+	} {
+		next := slices.Index(requests, want)
+		if next <= at {
+			t.Fatalf("%q is missing or out of order in %q", want, requests)
+		}
+		at = next
+	}
 }
 
 func TestPushToABucket(t *testing.T) {

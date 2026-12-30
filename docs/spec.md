@@ -20,7 +20,7 @@ Status: proposal. Section 9 lists what is still to decide; nothing is provisione
 
 - **Cache**: the bucket, laid out as a Nix binary cache (`nix-cache-info`, `<hash>.narinfo`,
   `nar/<file hash>.nar.<ext>`).
-- **Push**: one CI job copying the closures it built into the cache.
+- **Push**: one CI job declaring roots, and copying into the cache the closures it does not hold yet.
 - **Root**: a store path a push declares live. A **roots file** is the list of roots of one push.
 - **Sweep**: one run of the garbage collection.
 - **Lock**: an object in the bucket that makes pushes and a sweep exclude each other.
@@ -84,9 +84,17 @@ if told that there must be one (`--require-paths`).
    and attempt (`<commit>.<run id>.<attempt>`) so each attempt writes its own roots file instead of
    replacing an earlier one. `<ref>` is the full one, `refs/heads/main`: a branch and a tag may
    share a short name.
-4. `nix copy --to 's3://…?secret-key=…'` the closures, with Nix's memory of what the
-   cache has turned off (`narinfo-cache-positive-ttl`): a sweep may have deleted it since.
-5. Delete `locks/push/<run id>`, on failure and on a signal too.
+4. Leave out of the copy every root whose whole closure is in the cache: each narinfo reached from
+   it through `References` is there. Its own narinfo is not enough, as a sweep that stopped partway
+   may have removed a reference's. Such a root need not be in the local store, so a job can root
+   all its outputs without downloading those it did not build. The push's lock keeps a sweep from
+   removing the closure meanwhile. A narinfo that cannot be read, or that is of another path,
+   fails the push.
+5. `nix copy --to 's3://…?secret-key=…'` the closures of the other roots, with Nix's memory of what
+   the cache has turned off (`narinfo-cache-positive-ttl`): a sweep may have deleted it since. Nix
+   first fetches a root that is not in the local store from the job's substituters; one that is
+   nowhere fails the push. With no root left to copy, Nix is not run.
+6. Delete `locks/push/<run id>`, on failure and on a signal too.
 
 A push whose job is killed leaves its lock. A lock older than the longest allowed job (`--stale`,
 6 hours) is stale, and a sweep ignores and removes it.
@@ -108,7 +116,8 @@ bucket, but not sign a path.
 3. Choose the kept roots: for each `<owner>/<repo>/<ref>` and `<job>`, the newest roots file,
    the newest complete roots file, and every roots file younger than the retention. A roots file is
    complete when it lists at least one root and every root has a narinfo in the cache (Nix adds a
-   path only after its references, so a root's narinfo means its closure was copied). Files of one
+   path only after its references, so a root's narinfo means its closure was copied; a sweep that
+   stopped partway since may have left a hole in it, which the next push of the root fills). Files of one
    ref and job with the same creation time are treated alike.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
@@ -147,7 +156,8 @@ What can still go wrong, and what covers it:
   kept root stays, a young object stays, a shared NAR stays while one narinfo names it.
 - The lock: a sweep that finds a fresh push lock deletes nothing; a stale one is removed.
 - `push` with the real `nix`, to a directory and to an S3 server in process; with a fake one, that
-  the roots file and the lock are there when the copy starts.
+  the roots file and the lock are there when the copy starts. A root the cache holds, a closure
+  with a hole, a root only a substituter has, and one that is nowhere.
 - Before the first real sweep: a dry run against the real bucket, its list read by a person.
 
 ## 8. Costs
