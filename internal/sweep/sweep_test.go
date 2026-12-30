@@ -271,6 +271,135 @@ func TestKeptRootsFilesByJob(t *testing.T) {
 	c.CheckFetches(arm)
 }
 
+func TestFailedPushDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dep := c.Add("dep", "dep")
+	good := c.Add("good", "good", dep)
+	older := c.Add("older", "older")
+	partial := c.Add("partial", "partial")
+	never := c.Build("never", "never copied")
+	c.Age(old, dep, good, older, partial)
+
+	c.Roots("o/r/main/1.1.1-job", 20*old, older)
+	c.Roots("o/r/main/2.2.1-job", 10*old, good)
+	c.Roots("o/r/main/3.3.1-job", 5*old, partial, never)
+
+	want := []string{c.Narinfo(older), c.NAR(older), "roots/o/r/main/1.1.1-job"}
+	report := run(t, c)
+	if got := deletedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("deleted %q, want %q", got, want)
+	}
+	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/3.3.1-job"}}
+	if !reflect.DeepEqual(report.Missing, wantMissing) {
+		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	}
+	if report.RootsFiles != 2 || report.Roots != 3 || report.Marked != 3 {
+		t.Errorf("report = %+v, want 2 roots files, 3 roots, 3 marked", report)
+	}
+	c.CheckFetches(good)
+	c.CheckFetches(partial)
+}
+
+func TestEmptyRootsFileDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dep := c.Add("dep", "dep")
+	good := c.Add("good", "good", dep)
+	c.Age(old, dep, good)
+
+	c.Roots("o/r/main/1-job", 10*old, good)
+	c.Roots("o/r/main/2-job", 5*old)
+
+	report := run(t, c)
+	if len(report.Deleted) != 0 {
+		t.Errorf("deleted %q, want none", deletedKeys(report))
+	}
+	if report.RootsFiles != 2 || report.Roots != 1 || report.Marked != 2 || len(report.Missing) != 0 {
+		t.Errorf("report = %+v, want 2 roots files, 1 root, 2 marked, none missing", report)
+	}
+	c.CheckFetches(good)
+}
+
+func TestLaterCompleteRootsFileAllowsOlderFilesToBeDeleted(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	older := c.Add("older", "older")
+	newer := c.Add("newer", "newer")
+	never := c.Build("never", "never copied")
+	c.Age(old, older, newer)
+
+	c.Roots("o/r/main/1-job", 20*old, older)
+	c.Roots("o/r/main/2-job", 10*old, never)
+	c.Roots("o/r/main/3-job", 5*old, newer)
+
+	want := []string{c.Narinfo(older), c.NAR(older), "roots/o/r/main/1-job", "roots/o/r/main/2-job"}
+	report := run(t, c)
+	if got := deletedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("deleted %q, want %q", got, want)
+	}
+	if report.RootsFiles != 1 || report.Roots != 1 || report.Marked != 1 || len(report.Missing) != 0 {
+		t.Errorf("report = %+v, want 1 roots file, 1 root, 1 marked, none missing", report)
+	}
+	c.CheckFetches(newer)
+}
+
+func TestNoCompleteRootsFileKeepsNewest(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	copied1 := c.Add("copied1", "copied1")
+	copied2 := c.Add("copied2", "copied2")
+	miss1 := c.Build("miss1", "miss1")
+	miss2 := c.Build("miss2", "miss2")
+	c.Age(old, copied1, copied2)
+
+	c.Roots("o/r/main/1-job", 10*old, copied1, miss1)
+	c.Roots("o/r/main/2-job", 5*old, copied2, miss2)
+
+	want := []string{c.Narinfo(copied1), c.NAR(copied1), "roots/o/r/main/1-job"}
+	report := run(t, c)
+	if got := deletedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("deleted %q, want %q", got, want)
+	}
+	wantMissing := []sweep.Missing{{Path: miss2, Referrer: "roots/o/r/main/2-job"}}
+	if !reflect.DeepEqual(report.Missing, wantMissing) {
+		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	}
+	if report.RootsFiles != 1 || report.Roots != 2 || report.Marked != 1 {
+		t.Errorf("report = %+v, want 1 roots file, 2 roots, 1 marked", report)
+	}
+	c.CheckFetches(copied2)
+}
+
+func TestTiedCompleteRootsFilesAllStay(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	first := c.Add("first", "first")
+	second := c.Add("second", "second")
+	never := c.Build("never", "never copied")
+	c.Age(old, first, second)
+
+	c.Roots("o/r/main/1-job", 10*old, first)
+	c.Roots("o/r/main/2-job", 10*old, second)
+	c.Roots("o/r/main/3-job", 10*old, never)
+	c.Roots("o/r/main/4-job", 5*old, never)
+
+	want := []string{"roots/o/r/main/3-job"}
+	report := run(t, c)
+	if got := deletedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("deleted %q, want %q", got, want)
+	}
+	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/4-job"}}
+	if !reflect.DeepEqual(report.Missing, wantMissing) {
+		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	}
+	if report.RootsFiles != 3 || report.Roots != 3 || report.Marked != 2 {
+		t.Errorf("report = %+v, want 3 roots files, 3 roots, 2 marked", report)
+	}
+	c.CheckFetches(first)
+	c.CheckFetches(second)
+}
+
 func TestRootsFileYoungerThanTheGraceStays(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)

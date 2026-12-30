@@ -17,11 +17,12 @@ job="$GITHUB_JOB-$RUNNER_OS-$RUNNER_ARCH-$digest"
 # Nor is GITHUB_RUN_ID of one job. Nothing has to find the lock again: a random part is enough.
 random=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
+# The run id and attempt keep a failed re-run from replacing an earlier attempt's roots file.
 args=(
     --to "$PUSH_CACHE"
     --repo "$GITHUB_REPOSITORY"
     --ref "$GITHUB_REF"
-    --commit "$GITHUB_SHA"
+    --commit "$GITHUB_SHA.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
     --job "$job"
     --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$random"
 )

@@ -17,7 +17,8 @@ import (
 
 // Options are the parameters of a sweep.
 type Options struct {
-	// Retention is how long a roots file keeps its roots when a newer one exists for its ref and job.
+	// Retention is how long a roots file keeps its roots once it is no longer the newest, or the
+	// newest complete one, of its ref and job.
 	Retention time.Duration
 	// Grace is the age under which no object is deleted, whatever reaches it.
 	Grace time.Duration
@@ -87,18 +88,16 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 	}
 	c := classify(objects)
 
-	kept, err := keptRootsFiles(c.roots, now, opts.Retention)
-	if err != nil {
-		return Report{}, err
-	}
 	infos, err := readNarinfos(ctx, st, c.narinfos)
 	if err != nil {
 		return Report{}, err
 	}
-	roots, err := readRoots(ctx, st, c.roots, kept)
+	files, err := readRootsFiles(ctx, st, c.roots)
 	if err != nil {
 		return Report{}, err
 	}
+	kept := keptRootsFiles(files, infos, now, opts.Retention)
+	roots := collectRoots(files, kept)
 	marked, missing, err := mark(roots, infos)
 	if err != nil {
 		return Report{}, err
@@ -187,29 +186,58 @@ func parseRefJob(key string) (refJob, error) {
 	return refJob{dir: path.Dir(key), job: job}, nil
 }
 
-// keptRootsFiles returns the keys of the newest roots file of each (ref, job) and of every one
-// younger than the retention. Files of one (ref, job) created at the same time are all the newest:
-// a bucket's times are only so precise.
-func keptRootsFiles(files []storage.Object, now time.Time, retention time.Duration) (map[string]bool, error) {
-	keys := make([]refJob, len(files))
-	newest := map[refJob]time.Time{}
-	for i, f := range files {
-		rj, err := parseRefJob(f.Key)
+// rootsFile is one parsed roots file of the cache.
+type rootsFile struct {
+	key     string
+	refJob  refJob
+	created time.Time
+	roots   []string // distinct store paths in order
+}
+
+// complete reports whether f lists at least one root and every one has a narinfo in infos.
+func (f rootsFile) complete(infos map[string]narinfo.Info) bool {
+	if len(f.roots) == 0 {
+		return false
+	}
+	for _, root := range f.roots {
+		key, err := narinfo.Key(root)
 		if err != nil {
-			return nil, err
+			return false
 		}
-		keys[i] = rj
-		if f.Created.After(newest[rj]) {
-			newest[rj] = f.Created
+		if _, ok := infos[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// keptRootsFiles returns the keys of the newest roots file of each (ref, job), of the newest
+// complete roots file of each (ref, job), and of every one younger than the retention. Files of
+// one (ref, job) created at the same time are treated alike: a bucket's times are only so precise.
+func keptRootsFiles(files []rootsFile, infos map[string]narinfo.Info, now time.Time, retention time.Duration) map[string]bool {
+	complete := make([]bool, len(files))
+	newest := map[refJob]time.Time{}
+	newestComplete := map[refJob]time.Time{}
+	for i, f := range files {
+		if t, ok := newest[f.refJob]; !ok || f.created.After(t) {
+			newest[f.refJob] = f.created
+		}
+		if f.complete(infos) {
+			complete[i] = true
+			if t, ok := newestComplete[f.refJob]; !ok || f.created.After(t) {
+				newestComplete[f.refJob] = f.created
+			}
 		}
 	}
 	kept := map[string]bool{}
 	for i, f := range files {
-		if now.Sub(f.Created) < retention || f.Created.Equal(newest[keys[i]]) {
-			kept[f.Key] = true
+		if now.Sub(f.created) < retention ||
+			f.created.Equal(newest[f.refJob]) ||
+			(complete[i] && f.created.Equal(newestComplete[f.refJob])) {
+			kept[f.key] = true
 		}
 	}
-	return kept, nil
+	return kept
 }
 
 func readNarinfos(ctx context.Context, st storage.Storage, objects []storage.Object) (map[string]narinfo.Info, error) {
@@ -235,31 +263,53 @@ func readNarinfos(ctx context.Context, st storage.Storage, objects []storage.Obj
 // link is a store path and what names it.
 type link struct{ path, referrer string }
 
-// readRoots returns the distinct roots the kept files list, one store path per line.
-func readRoots(ctx context.Context, st storage.Storage, files []storage.Object, kept map[string]bool) ([]link, error) {
-	var roots []link
-	seen := map[string]bool{}
-	for _, f := range files {
-		if !kept[f.Key] {
-			continue
-		}
-		data, err := st.Read(ctx, f.Key)
+// readRootsFiles reads and parses every roots file of the cache, one store path per line.
+func readRootsFiles(ctx context.Context, st storage.Storage, objects []storage.Object) ([]rootsFile, error) {
+	files := make([]rootsFile, len(objects))
+	for i, o := range objects {
+		rj, err := parseRefJob(o.Key)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", f.Key, err)
+			return nil, err
 		}
+		data, err := st.Read(ctx, o.Key)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", o.Key, err)
+		}
+		var roots []string
+		seen := map[string]bool{}
 		for line := range strings.Lines(string(data)) {
 			root := strings.TrimSpace(line)
 			if root == "" || seen[root] {
 				continue
 			}
 			if _, err := narinfo.Hash(root); err != nil {
-				return nil, fmt.Errorf("read %s: %w", f.Key, err)
+				return nil, fmt.Errorf("read %s: %w", o.Key, err)
 			}
 			seen[root] = true
-			roots = append(roots, link{path: root, referrer: f.Key})
+			roots = append(roots, root)
+		}
+		files[i] = rootsFile{key: o.Key, refJob: rj, created: o.Created, roots: roots}
+	}
+	return files, nil
+}
+
+// collectRoots returns the distinct roots the kept files list, in order.
+func collectRoots(files []rootsFile, kept map[string]bool) []link {
+	var roots []link
+	seen := map[string]bool{}
+	for _, f := range files {
+		if !kept[f.key] {
+			continue
+		}
+		for _, root := range f.roots {
+			if seen[root] {
+				continue
+			}
+			seen[root] = true
+			roots = append(roots, link{path: root, referrer: f.key})
 		}
 	}
-	return roots, nil
+	return roots
 }
 
 // mark follows the references from the roots, and returns the keys of the narinfos it reaches and
