@@ -4,6 +4,7 @@
 package cachetest
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -182,6 +183,9 @@ func (c *Cache) objects() map[string]time.Time {
 			return err
 		}
 		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // vanished since the directory was read: a write's temporary file, for one
+		}
 		if err != nil {
 			return err
 		}
