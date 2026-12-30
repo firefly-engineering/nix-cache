@@ -1,5 +1,5 @@
-// Command nix-cache keeps a Nix binary cache on a plain bucket: it sweeps what no kept root
-// reaches, and will push closures with the roots that keep them (docs/spec.md).
+// Command nix-cache keeps a Nix binary cache on a plain bucket: it pushes closures with
+// the roots that keep them, and sweeps what no kept root reaches (docs/spec.md).
 package main
 
 import (
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 	"time"
@@ -22,10 +23,24 @@ const usage = `usage: nix-cache <command>
 
 A Nix binary cache on a plain bucket: see docs/spec.md.
 
+  nix-cache push [flags] [<store path>...]
+                       copy the closures of store paths to a cache; with no
+                       argument, they are read one per line from standard input
   nix-cache sweep [flags] <cache>
                        delete what no kept root reaches from a cache
   nix-cache help       print this
   nix-cache version    print the version
+
+push:
+  --to <cache>         the cache
+  --repo <owner>/<repo>, --ref <ref>, --commit <commit>, --job <job>
+                       what the push is of: they name its roots file. No two pushes
+                       of a commit share a job, and the job is the same at the next commit
+  --run-id <id>        names the push's lock: no other push has it, not even a later try
+  --wait <age>         how long to wait for a running sweep to end (1h)
+  --require-paths      fail when there is no store path
+  --nix <program>      the Nix that copies (nix)
+It signs with the secret key in NIX_CACHE_SIGNING_KEY: the key itself, not its file.
 
 sweep:
   --dry-run            delete nothing, take no lock, report what a sweep would delete
@@ -46,8 +61,13 @@ with the credentials in AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and, if any, AW
 type system struct {
 	dir    string // the working directory
 	getenv func(string) string
-	clock  func() time.Time
-	http   s3.HTTPClient
+	// environ is the environment of the programs it runs, and lookPath finds them by name.
+	environ  []string
+	lookPath func(string) (string, error)
+	tempDir  string
+	in       io.Reader
+	clock    func() time.Time
+	http     s3.HTTPClient
 	// holder tells a person who holds the locks this process takes.
 	holder string
 }
@@ -68,11 +88,15 @@ func runProcess() int {
 	// Left alone, a write to a closed standard output or error kills the process there and then.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	return run(ctx, os.Args[1:], system{
-		dir:    dir,
-		getenv: os.Getenv,
-		clock:  time.Now,
-		http:   awshttp.NewBuildableClient(),
-		holder: holder(os.Getenv, os.Hostname, os.Getpid()),
+		dir:      dir,
+		getenv:   os.Getenv,
+		environ:  os.Environ(),
+		lookPath: exec.LookPath,
+		tempDir:  os.TempDir(),
+		in:       os.Stdin,
+		clock:    time.Now,
+		http:     awshttp.NewBuildableClient(),
+		holder:   holder(os.Getenv, os.Hostname, os.Getpid()),
 	}, os.Stdout, os.Stderr)
 }
 
@@ -91,8 +115,13 @@ func holder(getenv func(string) string, hostname func() (string, error), pid int
 // run is the program given its arguments, its surroundings and its two streams, and returns its
 // exit status.
 func run(ctx context.Context, args []string, sys system, out, errw io.Writer) int {
-	if len(args) > 0 && args[0] == "sweep" {
-		return runSweep(ctx, args[1:], sys, out, errw)
+	if len(args) > 0 {
+		switch args[0] {
+		case "push":
+			return runPush(ctx, args[1:], sys, out, errw)
+		case "sweep":
+			return runSweep(ctx, args[1:], sys, out, errw)
+		}
 	}
 	if len(args) == 1 {
 		switch args[0] {

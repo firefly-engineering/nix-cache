@@ -141,7 +141,7 @@ func classify(objects []storage.Object) contents {
 		switch {
 		case strings.HasPrefix(o.Key, narPrefix):
 			c.nars = append(c.nars, o)
-		case strings.HasPrefix(o.Key, "roots/"):
+		case strings.HasPrefix(o.Key, storage.RootsPrefix):
 			c.roots = append(c.roots, o)
 		case strings.HasSuffix(o.Key, narinfo.Suffix) && !strings.Contains(o.Key, "/"):
 			c.narinfos = append(c.narinfos, o)

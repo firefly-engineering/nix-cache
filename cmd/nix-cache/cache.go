@@ -16,6 +16,8 @@ import (
 type location struct {
 	dir    string
 	bucket *storage.S3Config
+	// nixURL is what Nix calls the cache.
+	nixURL *url.URL
 }
 
 // open returns the cache, and what the caller calls when done with it.
@@ -36,7 +38,7 @@ func parseCache(arg string, sys system) (location, error) {
 		if !filepath.IsAbs(arg) {
 			arg = filepath.Join(sys.dir, arg)
 		}
-		return location{dir: arg}, nil
+		return directory(arg), nil
 	}
 	u, err := url.Parse(arg)
 	if err != nil {
@@ -47,12 +49,16 @@ func parseCache(arg string, sys system) (location, error) {
 		if err != nil {
 			return location{}, fmt.Errorf("%s: %w", arg, err)
 		}
-		return location{bucket: bucket}, nil
+		return location{bucket: bucket, nixURL: u}, nil
 	}
 	if u.Scheme != "file" || u.Host != "" || u.Path == "" || u.RawQuery != "" || u.Fragment != "" {
 		return location{}, fmt.Errorf("not a directory, a file:///<directory> URL or an s3://<bucket> one: %s", arg)
 	}
-	return location{dir: u.Path}, nil
+	return directory(u.Path), nil
+}
+
+func directory(dir string) location {
+	return location{dir: dir, nixURL: &url.URL{Scheme: "file", Path: dir}}
 }
 
 // parseBucket reads the URL of Nix's S3 store, of which it takes the parameters that say where the

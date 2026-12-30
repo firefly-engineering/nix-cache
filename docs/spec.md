@@ -65,16 +65,24 @@ what this table lists.
 
 ## 5. Push
 
-Inputs: the store paths to push, the bucket's URL and credentials, the signing key.
+Inputs: the store paths to push, the bucket's URL and credentials, the signing key. The credentials
+and the key are never on a command line: `nix copy` gets the credentials in its environment, and the
+key in a file that is there only while it runs. With no path to push, a push does nothing, or fails
+if told that there must be one (`--require-paths`).
 
-1. If `locks/sweep` exists, wait for it to go, up to a limit, then fail.
+1. If `locks/sweep` exists, wait for it to go, up to a limit (`--wait`, 1 hour), then fail.
 2. Create `locks/push/<run id>`, then look for `locks/sweep` again: a sweep that began since step 1
    may not have seen this push. If there is one, delete the lock and go back to step 1. The id is of
    one run of one job, so no two pushes share a lock.
 3. Write the roots file. It is written before the copy, so a sweep that starts later already
-   sees these roots.
-4. `nix copy --to 's3://…?secret-key=…'` the closures.
-5. Delete `locks/push/<run id>`, on failure too.
+   sees these roots. `<job>` has no slash, differs between any two pushes of a commit, and is the
+   same at the next commit. GitHub's own `github.job` is not enough: every leg of a matrix has the
+   same. The action adds the system and a digest of the workflow, the job, the matrix values and an
+   optional name. `<commit>` has no dash, so the first one ends it. `<ref>` is the full one,
+   `refs/heads/main`: a branch and a tag may share a short name.
+4. `nix copy --to 's3://…?secret-key=…'` the closures, with Nix's memory of what the
+   cache has turned off (`narinfo-cache-positive-ttl`): a sweep may have deleted it since.
+5. Delete `locks/push/<run id>`, on failure and on a signal too.
 
 A push whose job is killed leaves its lock. A lock older than the longest allowed job (`--stale`,
 6 hours) is stale, and a sweep ignores and removes it.
@@ -114,6 +122,8 @@ What can still go wrong, and what covers it:
   `nix copy --to file://…` of small closures: an unreachable path goes, a shared dependency of a
   kept root stays, a young object stays, a shared NAR stays while one narinfo names it.
 - The lock: a sweep that finds a fresh push lock deletes nothing; a stale one is removed.
+- `push` with the real `nix`, to a directory and to an S3 server in process; with a fake one, that
+  the roots file and the lock are there when the copy starts.
 - Before the first real sweep: a dry run against the real bucket, its list read by a person.
 
 ## 8. Costs
