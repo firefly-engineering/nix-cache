@@ -42,8 +42,20 @@ func open(t *testing.T, c *cachetest.Cache) *storage.Dir {
 // reported the same, and returns the report.
 func run(t *testing.T, c *cachetest.Cache) sweep.Report {
 	t.Helper()
+	return runOpts(t, c, sweep.Options{Retention: retention, Grace: grace})
+}
+
+// runUnrooted is run with DeleteUnrooted set, for tests that sweep without live roots.
+func runUnrooted(t *testing.T, c *cachetest.Cache) sweep.Report {
+	t.Helper()
+	return runOpts(t, c, sweep.Options{Retention: retention, Grace: grace, DeleteUnrooted: true})
+}
+
+// runOpts is run with explicit options.
+func runOpts(t *testing.T, c *cachetest.Cache, opts sweep.Options) sweep.Report {
+	t.Helper()
 	dir := open(t, c)
-	opts := sweep.Options{Retention: retention, Grace: grace, DryRun: true}
+	opts.DryRun = true
 
 	before := c.Snapshot()
 	dry, err := sweep.Sweep(t.Context(), dir, clock, opts)
@@ -141,7 +153,7 @@ func TestYoungObjectsStay(t *testing.T) {
 	c.Age(grace+time.Second, past)
 
 	want := []string{c.Narinfo(past), c.NAR(past)}
-	if got := deletedKeys(run(t, c)); !slices.Equal(got, want) {
+	if got := deletedKeys(runUnrooted(t, c)); !slices.Equal(got, want) {
 		t.Errorf("deleted %q, want %q", got, want)
 	}
 }
@@ -156,7 +168,7 @@ func TestOldNARStaysWhileAYoungNarinfoNamesIt(t *testing.T) {
 		t.Fatal("the two paths do not share a NAR")
 	}
 
-	if got, want := deletedKeys(run(t, c)), []string{c.Narinfo(first)}; !slices.Equal(got, want) {
+	if got, want := deletedKeys(runUnrooted(t, c)), []string{c.Narinfo(first)}; !slices.Equal(got, want) {
 		t.Errorf("deleted %q, want %q", got, want)
 	}
 }
@@ -180,7 +192,7 @@ func TestSharedNARStaysWhileOneNarinfoRemains(t *testing.T) {
 
 	// With the last narinfo that names it, the NAR goes too.
 	c.Remove("roots/o/r/main/1-job")
-	if got, want := deletedKeys(run(t, c)), []string{c.Narinfo(kept), nar}; !slices.Equal(got, want) {
+	if got, want := deletedKeys(runUnrooted(t, c)), []string{c.Narinfo(kept), nar}; !slices.Equal(got, want) {
 		t.Errorf("deleted %q, want %q", got, want)
 	}
 }
@@ -374,7 +386,7 @@ func TestFailedDeleteStopsAndReportsWhatWasDone(t *testing.T) {
 	info, nar := c.Narinfo(dead), c.NAR(dead)
 
 	report, err := sweep.Sweep(t.Context(), failing{open(t, c), nar}, clock,
-		sweep.Options{Retention: retention, Grace: grace})
+		sweep.Options{Retention: retention, Grace: grace, DeleteUnrooted: true})
 	if !errors.Is(err, errRefused) {
 		t.Errorf("err = %v, want %v", err, errRefused)
 	}
@@ -383,5 +395,117 @@ func TestFailedDeleteStopsAndReportsWhatWasDone(t *testing.T) {
 	}
 	if !c.Has("roots/o/r/main/1-job") {
 		t.Error("the sweep went on after a failed delete")
+	}
+}
+
+func TestUnrootedRefusal(t *testing.T) {
+	t.Parallel()
+	const absent = "/nix/store/00000000000000000000000000000000-absent"
+	for _, tc := range []struct {
+		name  string
+		setup func(c *cachetest.Cache) (extraDeleted []string)
+	}{
+		{
+			name:  "no roots file",
+			setup: func(*cachetest.Cache) []string { return nil },
+		},
+		{
+			name: "empty roots files",
+			setup: func(c *cachetest.Cache) []string {
+				c.Roots("o/r/main/1-job", old)
+				c.Roots("o/r/main/2-job", day)
+				return []string{"roots/o/r/main/1-job"}
+			},
+		},
+		{
+			name: "roots naming only absent paths",
+			setup: func(c *cachetest.Cache) []string {
+				c.Roots("o/r/main/1-job", day, absent)
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := cachetest.New(t)
+			a := c.Add("alpha", "alpha")
+			b := c.Add("beta", "beta")
+			c.Age(old, a, b)
+			extra := tc.setup(c)
+
+			want := []string{c.Narinfo(a), c.Narinfo(b)}
+			nars := []string{c.NAR(a), c.NAR(b)}
+			slices.Sort(want)
+			slices.Sort(nars)
+			want = append(append(want, nars...), extra...)
+
+			dir := open(t, c)
+			before := c.Snapshot()
+
+			// A dry run reports everything it would delete and flags that a real sweep would refuse.
+			dry, err := sweep.Sweep(t.Context(), dir, clock, sweep.Options{Retention: retention, Grace: grace, DryRun: true})
+			if err != nil {
+				t.Fatalf("dry run: %v", err)
+			}
+			if !dry.WouldRefuse {
+				t.Error("dry run: WouldRefuse = false, want true")
+			}
+			if got := deletedKeys(dry); !slices.Equal(got, want) {
+				t.Errorf("dry run deleted %q, want %q", got, want)
+			}
+			if !maps.Equal(before, c.Snapshot()) {
+				t.Error("the dry run changed the cache")
+			}
+
+			// A real sweep refuses with ErrUnrooted and leaves the cache untouched.
+			refused, err := sweep.Sweep(t.Context(), dir, clock, sweep.Options{Retention: retention, Grace: grace})
+			if !errors.Is(err, sweep.ErrUnrooted) {
+				t.Errorf("err = %v, want %v", err, sweep.ErrUnrooted)
+			}
+			if len(refused.Deleted) != 0 {
+				t.Errorf("refused report deleted %+v, want none", refused.Deleted)
+			}
+			if !maps.Equal(before, c.Snapshot()) {
+				t.Error("the refused sweep changed the cache")
+			}
+
+			// With DeleteUnrooted, both dry and real sweeps go on as before.
+			report := runUnrooted(t, c)
+			if report.WouldRefuse {
+				t.Error("DeleteUnrooted: WouldRefuse = true, want false")
+			}
+			if got := deletedKeys(report); !slices.Equal(got, want) {
+				t.Errorf("deleted %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestEmptyCacheWithOnlyNixCacheInfo(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dir := open(t, c)
+	if err := dir.Write(t.Context(), "nix-cache-info", []byte("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	report := run(t, c)
+	if report.WouldRefuse || len(report.Deleted) != 0 || report.Marked != 0 {
+		t.Errorf("report = %+v, want empty successful sweep", report)
+	}
+	if !c.Has("nix-cache-info") {
+		t.Error("nix-cache-info is gone")
+	}
+}
+
+func TestUnrootedWithOnlyYoungPathsSucceeds(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	young := c.Add("young", "young")
+	c.Age(grace-time.Second, young)
+
+	report := run(t, c)
+	if report.WouldRefuse || len(report.Deleted) != 0 {
+		t.Errorf("report = %+v, want no refusal and nothing deleted", report)
 	}
 }

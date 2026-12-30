@@ -37,6 +37,7 @@ func runSweep(ctx context.Context, args []string, sys system, out, errw io.Write
 	flags.Func("wait", "", ageInto(&locks.Wait))
 	flags.Func("stale", "", ageInto(&locks.Stale))
 	flags.BoolVar(&breakLock, "break-lock", false, "")
+	flags.BoolVar(&opts.DeleteUnrooted, "delete-unrooted", false, "")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return say(out, usage, 0)
 	} else if err != nil {
@@ -67,6 +68,11 @@ func runSweep(ctx context.Context, args []string, sys system, out, errw io.Write
 	}
 	// The lock is released by now: whoever reads the report may be slow, or never read it.
 	if err == nil {
+		if report.WouldRefuse {
+			if say(errw, fmt.Sprintf("nix-cache: warning: %v; a real sweep would refuse without --delete-unrooted\n", sweep.ErrUnrooted), 0) != 0 {
+				return 1
+			}
+		}
 		return say(out, render(report), 0)
 	}
 	// What a sweep deleted before it failed is worth knowing; one that failed earlier did nothing.
@@ -86,7 +92,11 @@ func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts swe
 		return report, fmt.Errorf("nothing was swept: %w", err)
 	}
 	defer func() { err = errors.Join(err, held.Release(ctx)) }()
-	return sweep.Sweep(ctx, locks.Storage, locks.Clock, opts)
+	report, err = sweep.Sweep(ctx, locks.Storage, locks.Clock, opts)
+	if errors.Is(err, sweep.ErrUnrooted) {
+		err = fmt.Errorf("%w; pass --delete-unrooted to delete anyway", err)
+	}
+	return report, err
 }
 
 // render lays a report out: a line per object and per missing reference, then the totals.

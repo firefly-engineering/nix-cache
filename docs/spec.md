@@ -92,11 +92,13 @@ A push whose job is killed leaves its lock. A lock older than the longest allowe
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
 5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR
-   that no remaining narinfo names, then every roots file not kept.
+   that no remaining narinfo names, then every roots file not kept. If no path was marked and at
+   least one narinfo would be deleted, refuse and delete nothing unless `--delete-unrooted` is
+   given.
 6. Remove `locks/sweep`: on a failure and on a signal too, whatever the step.
 
-`--dry-run` does steps 3 to 5 without deleting and prints the paths and bytes it would free. It
-takes no lock.
+`--dry-run` does steps 3 to 5 without deleting and prints the paths and bytes it would free,
+warning if a real sweep would refuse. It takes no lock.
 
 Defaults: retention 30 days, grace 7 days. Both are arguments.
 
@@ -105,6 +107,7 @@ What can still go wrong, and what covers it:
 | Risk | Cover |
 |---|---|
 | A sweep deletes what a concurrent push skipped as present | the two locks |
+| A sweep runs against a bucket whose roots are missing or empty | it refuses to delete narinfos when no path is marked, unless `--delete-unrooted` is given |
 | A wrong sweep | the bucket's soft delete keeps deleted objects for the grace period |
 | A client remembers a deleted path (Nix caches a narinfo lookup for up to 30 days) and fails to fetch it | it builds locally with `fallback = true`; retention keeps this to paths nobody has built for a month |
 
