@@ -44,9 +44,66 @@ Priority: 41
 
 `Priority: 41` puts the cache after `cache.nixos.org` (40): a path both have comes from there.
 
+## Sweep
+
+[`.github/workflows/sweep.yml`](../.github/workflows/sweep.yml) runs `nix-cache sweep` against the
+bucket every Sunday at 04:00 UTC and on manual dispatch, with the sweep secrets above. Only one
+sweep runs at a time (`concurrency`, without cancelling an in-progress run), and the job time limit
+(300 minutes) stays under the 6-hour stale-lock age.
+
+Manual dispatch accepts three inputs:
+
+- `dry-run` (default `true`): runs with `--dry-run` even when `SWEEP_DELETES` is `true`. Uncheck it
+  to remove objects when `SWEEP_DELETES` is `true`.
+- `retention` (default `30d`): how long a roots file keeps its roots once it is no longer the newest,
+  or the newest complete one, of its ref and job.
+- `grace` (default `7d`): age under which nothing is removed.
+
+### Reading a report
+
+Each run writes its report to the job log and a summary to the workflow's job summary:
+
+- **Mode, retention and grace**: the heading says `Sweep (dry run)` when `--dry-run` was passed,
+  and `Sweep` when the run may remove objects to `trash/`.
+- **Roots kept**: distinct roots across the kept roots files (`roots kept: <R>, in <F> roots files`).
+- **Paths marked**: store paths in the cache reached from those kept roots.
+- **Removed / would remove to `trash/`**: count and total bytes of objects moved to `trash/` (or
+  that a real sweep would move). Bytes stop being billed 7 days later, when the bucket's lifecycle
+  rule empties `trash/`.
+- **Missing references**: paths named by a kept roots file or by a marked path's `References` whose
+  `.narinfo` is absent from the cache. The sweep still completes, and the workflow fails the job
+  afterward so missing references are seen.
+
+In the job log (and up to 200 lines in the job summary):
+
+- `remove <bytes> <key> [<store path>]`: an object removed to `trash/<key>` (or that a dry run
+  would remove). Narinfos include their store path.
+- `missing <store path> named by <referrer>`: each missing reference and the roots file or store
+  path that named it.
+
+If a dry run marks zero paths while narinfos would be removed, the summary shows a warning that a
+real sweep would refuse without `--delete-unrooted`. The workflow never passes `--delete-unrooted`.
+
+### Switching deletion on
+
+With no configuration, the workflow always passes `--dry-run` and removes nothing.
+
+1. Run a manual dry run (`gh workflow run sweep.yml`) and read its job summary and log to confirm
+   that kept roots, marked paths, and the objects that would move to `trash/` look right.
+2. Confirm the bucket's 7-day lifecycle rule on `trash/` is in place, so moved objects are freed.
+3. Set the repository variable `SWEEP_DELETES` to `true` (Settings → Secrets and variables →
+   Actions → Variables, or `gh variable set SWEEP_DELETES --body true`).
+
+Any value other than `true`, or deleting the variable (`gh variable delete SWEEP_DELETES`), puts
+scheduled and manual runs back into dry-run mode. Even with `SWEEP_DELETES` set to `true`, a manual
+dispatch defaults `dry-run` to `true` so you can still preview a run before unchecking it.
+
+If a real sweep removes something it should not have, see [Undo a sweep](#undo-a-sweep).
+
 ## Undo a sweep
 
-A sweep moves what it removes from `<key>` to `trash/<key>`, and lists the keys in its report. One
+A sweep moves what it removes from `<key>` to `trash/<key>`, and lists the keys in its report (the
+full list is in the workflow's job log, and the first 200 lines are in the job summary). One
 that failed or was killed may have moved an object it does not list: `trash/` itself has them all. The
 bucket's lifecycle rule deletes an object there 7 days after the sweep; until then, copy it back.
 

@@ -1,0 +1,62 @@
+# Weekly garbage collection of the organisation's Nix binary cache (docs/spec.md, section 6;
+# docs/cache.md). Dry run until the repository variable SWEEP_DELETES is set to "true".
+name: Sweep
+
+on:
+  schedule:
+    # Sunday at 04:00 UTC.
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Dry run even when SWEEP_DELETES is true (uncheck to remove when SWEEP_DELETES is true).
+        type: boolean
+        default: true
+      retention:
+        description: How long a roots file keeps its roots once it is no longer the newest, or the newest complete one, of its ref and job.
+        type: string
+        default: "30d"
+      grace:
+        description: Age under which nothing is removed.
+        type: string
+        default: "7d"
+
+permissions:
+  contents: read
+
+# No two sweeps run at once, and a queued run must not cancel a sweep mid-removal.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: sweep
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Under the 6h stale-lock age (360m), so a timed-out job cannot still hold the lock past it.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v22
+        with:
+          extra-conf: |
+            extra-substituters = https://firefly-toolbox.cachix.org
+            extra-trusted-public-keys = firefly-toolbox.cachix.org-1:4RgCoc0+CS7QhRarG109VmWlnlYi+rQ5JYrCsRP5aK8=
+      - uses: ./substituter
+      # Built in its own step so the sweep credentials are never in Nix's environment.
+      - id: build
+        name: Build nix-cache
+        run: |
+          pkg=$(nix build --quiet --no-link --print-out-paths .#nix-cache)
+          echo "bin=$pkg/bin/nix-cache" >> "$GITHUB_OUTPUT"
+      - name: Run sweep
+        env:
+          NIX_CACHE_BIN: ${{ steps.build.outputs.bin }}
+          SWEEP_CACHE: s3://nix-cache?endpoint=https://2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com&region=auto
+          SWEEP_DELETES: ${{ vars.SWEEP_DELETES }}
+          SWEEP_DRY_RUN: ${{ inputs.dry-run }}
+          SWEEP_RETENTION: ${{ inputs.retention }}
+          SWEEP_GRACE: ${{ inputs.grace }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.NIX_CACHE_SWEEP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.NIX_CACHE_SWEEP_SECRET_ACCESS_KEY }}
+        run: exec ./.github/scripts/sweep.sh

@@ -18,9 +18,10 @@ There is no server and no database. Read [`docs/spec.md`](docs/spec.md) first; t
 | `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH`, and an S3 server in process |
 | `action.yml`, `action/push.sh` | the GitHub action around `nix-cache push`, for other repositories |
 | `substituter/action.yml` | the GitHub action that makes a job read from the cache |
+| `.github/workflows/sweep.yml`, `.github/scripts/sweep.sh` | the weekly sweep workflow and its runner |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
-| `docs/cache.md` | the real bucket: its names, hostname, public key and secrets' names |
+| `docs/cache.md` | the real bucket: its names, hostname, public key, secrets and sweep runbook |
 | `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |
 
 ## Development
