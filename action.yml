@@ -9,8 +9,10 @@ inputs:
     description: Fail when there is no path, instead of pushing nothing ("true" or "false").
     default: "false"
   cache:
-    description: The bucket, as s3://<bucket>?endpoint=<host>&region=<region>.
-    required: true
+    description: >-
+      The bucket, as s3://<bucket>?endpoint=<URL>&region=<region>. The default is the organisation's
+      cache (docs/cache.md): this is the one place its URL is written.
+    default: s3://nix-cache?endpoint=https://2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com&region=auto
   access-key-id:
     description: The id of a key that may read, write and delete the bucket's objects.
     required: true

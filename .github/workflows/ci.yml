@@ -36,13 +36,12 @@ jobs:
         run: |
           paths=$(nix build --quiet --no-link --print-out-paths .#nix-cache)
           { echo 'paths<<EOF'; echo "$paths"; echo EOF; } >> "$GITHUB_OUTPUT"
-      # The names and the public key below are those of docs/cache.md.
+      # The names and the public key below are those of docs/cache.md; the bucket is the action's default.
       - uses: ./
         if: github.event_name == 'push'
         with:
           paths: ${{ steps.build.outputs.paths }}
           require-paths: "true"
-          cache: s3://nix-cache?endpoint=2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com&region=auto
           access-key-id: ${{ secrets.NIX_CACHE_PUSH_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.NIX_CACHE_PUSH_SECRET_ACCESS_KEY }}
           signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}

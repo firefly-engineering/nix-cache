@@ -8,7 +8,7 @@ What exists, and what it is called. No secret value is here. Created for
 | Host | Cloudflare R2, account `2ba4549d287e7a7be07d486016086399` |
 | Bucket | `nix-cache` |
 | S3 endpoint | `2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com`, region `auto` |
-| `cache` input of the action | `s3://nix-cache?endpoint=2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com&region=auto` |
+| `cache` input of the action | its default, in [`action.yml`](../action.yml): a workflow does not write it |
 | Public hostname | `nix-cache.firefly.engineering` |
 | Public key | `nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=` |
 
