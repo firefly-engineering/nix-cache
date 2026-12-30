@@ -17,6 +17,7 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 | `internal/lock/` | the locks between pushes and a sweep |
 | `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH`, and an S3 server in process |
 | `action.yml`, `action/push.sh` | the GitHub action around `nix-cache push`, for other repositories |
+| `substituter/action.yml` | the GitHub action that makes a job read from the cache |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
 | `docs/cache.md` | the real bucket: its names, hostname, public key and secrets' names |

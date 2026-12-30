@@ -9,8 +9,8 @@ What exists, and what it is called. No secret value is here. Created for
 | Bucket | `nix-cache` |
 | S3 endpoint | `2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com`, region `auto` |
 | `cache` input of the action | its default, in [`action.yml`](../action.yml): a workflow does not write it |
-| Public hostname | `nix-cache.firefly.engineering` |
-| Public key | `nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=` |
+| Public hostname | `nix-cache.firefly.engineering` (also in [`substituter/action.yml`](../substituter/action.yml), for workflows) |
+| Public key | `nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=` (also there) |
 
 The bucket and its hostname are Pulumi resources in
 [`.org`](https://github.com/firefly-engineering/.org/blob/main/src/r2.ts). The tokens, the signing

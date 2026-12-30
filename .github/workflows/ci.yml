@@ -29,6 +29,17 @@ jobs:
           extra-conf: |
             extra-substituters = https://firefly-toolbox.cachix.org
             extra-trusted-public-keys = firefly-toolbox.cachix.org-1:4RgCoc0+CS7QhRarG109VmWlnlYi+rQ5JYrCsRP5aK8=
+      # The cache as another repository reads it. A daemon that refused the settings would say so.
+      - id: cache
+        uses: ./substituter
+      - name: Nix has the cache among its substituters, and the daemon accepts it
+        env:
+          SUBSTITUTER: ${{ steps.cache.outputs.substituter }}
+          PUBLIC_KEY: ${{ steps.cache.outputs.public-key }}
+        run: |
+          nix config show substituters | grep -F "$SUBSTITUTER"
+          nix config show trusted-public-keys | grep -F "$PUBLIC_KEY"
+          ! nix store info 2>&1 | grep -F 'not a trusted user'
       - run: nix flake check --quiet
       # A pull request has no secrets, and what it builds is not kept.
       - id: build
@@ -36,7 +47,7 @@ jobs:
         run: |
           paths=$(nix build --quiet --no-link --print-out-paths .#nix-cache)
           { echo 'paths<<EOF'; echo "$paths"; echo EOF; } >> "$GITHUB_OUTPUT"
-      # The names and the public key below are those of docs/cache.md; the bucket is the action's default.
+      # The secrets' names are those of docs/cache.md; the bucket is the action's default.
       - uses: ./
         if: github.event_name == 'push'
         with:
@@ -49,10 +60,12 @@ jobs:
         if: github.event_name == 'push'
         env:
           STORE_PATHS: ${{ steps.build.outputs.paths }}
+          SUBSTITUTER: ${{ steps.cache.outputs.substituter }}
+          PUBLIC_KEY: ${{ steps.cache.outputs.public-key }}
         run: |
           # shellcheck disable=SC2086 # one path per line
-          nix copy --from https://nix-cache.firefly.engineering --to "$RUNNER_TEMP/store" \
-            --option trusted-public-keys 'nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=' \
+          nix copy --from "$SUBSTITUTER" --to "$RUNNER_TEMP/store" \
+            --option trusted-public-keys "$PUBLIC_KEY" \
             $STORE_PATHS
 
   # The dev shell's own tools, so CI and `just check` cannot disagree on versions.
