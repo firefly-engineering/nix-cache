@@ -49,6 +49,7 @@ sweep:
   --wait <age>         how long to wait for the running pushes to end (1h)
   --stale <age>        the age past which the holder of a lock is taken for dead (6h)
   --break-lock         remove the lock of another sweep, if it is stale
+  --delete-unrooted    delete narinfos even when no path is marked
 
 An age is a number of days (30d) or a Go duration (36h).
 

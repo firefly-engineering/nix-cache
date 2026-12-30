@@ -119,6 +119,102 @@ func TestSweep(t *testing.T) {
 	}
 }
 
+func TestSweepUnrooted(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dead := c.Add("dead", "dead")
+	c.Age(10*day, dead)
+	info, nar := c.Narinfo(dead), c.NAR(dead)
+	before := c.Snapshot()
+
+	// A dry run lists the deletions, exits zero, and warns that a real sweep would refuse.
+	status, dry, note := sweepCache(t, c, "--dry-run", c.Dir)
+	if status != 0 {
+		t.Errorf("dry run: status %d, stderr %q", status, note)
+	}
+	for _, want := range []string{"dry run", "warning", "--delete-unrooted"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("dry run stderr lacks %q: %q", want, note)
+		}
+	}
+	for _, want := range []string{dead, info, nar, "paths marked: 0\n", "objects deleted: 2, "} {
+		if !strings.Contains(dry, want) {
+			t.Errorf("dry run report lacks %q:\n%s", want, dry)
+		}
+	}
+	if !maps.Equal(before, c.Snapshot()) {
+		t.Error("the dry run changed the cache")
+	}
+
+	// With --delete-unrooted, a dry run does not warn that a real sweep would refuse.
+	status, dryOverride, note := sweepCache(t, c, "--dry-run", "--delete-unrooted", c.Dir)
+	if status != 0 || !strings.Contains(note, "dry run") || strings.Contains(note, "warning") {
+		t.Errorf("dry run with --delete-unrooted: status %d, stderr %q", status, note)
+	}
+	if dryOverride != dry {
+		t.Errorf("dry run with --delete-unrooted reported\n%s\nwant\n%s", dryOverride, dry)
+	}
+	if !maps.Equal(before, c.Snapshot()) {
+		t.Error("the dry run with --delete-unrooted changed the cache")
+	}
+
+	// A real sweep refuses, leaves the cache untouched, and releases its lock.
+	status, out, note := sweepCache(t, c, c.Dir)
+	if status != 1 || out != "" {
+		t.Errorf("refused sweep: status %d, stdout %q, stderr %q", status, out, note)
+	}
+	for _, want := range []string{"no path is marked", "--delete-unrooted"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("refused sweep stderr lacks %q: %q", want, note)
+		}
+	}
+	if c.Has("locks/sweep") {
+		t.Error("the refused sweep left its lock")
+	}
+	if !maps.Equal(before, c.Snapshot()) {
+		t.Error("the refused sweep changed the cache")
+	}
+
+	// With --delete-unrooted, the real sweep deletes as before and releases its lock.
+	status, out, note = sweepCache(t, c, "--delete-unrooted", c.Dir)
+	if status != 0 || note != "" {
+		t.Errorf("sweep with --delete-unrooted: status %d, stderr %q", status, note)
+	}
+	if out != dry {
+		t.Errorf("the sweep reports\n%s\nand the dry run\n%s", out, dry)
+	}
+	if c.Has(info) || c.Has(nar) || c.Has("locks/sweep") {
+		t.Error("the sweep with --delete-unrooted did not delete the path or left its lock")
+	}
+}
+
+func TestSweepEmptyCacheWithOnlyNixCacheInfo(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	if err := os.WriteFile(filepath.Join(c.Dir, "nix-cache-info"), []byte("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out, note := sweepCache(t, c, "--dry-run", c.Dir)
+	if status != 0 || !strings.Contains(note, "dry run") || strings.Contains(note, "warning") {
+		t.Errorf("dry run: status %d, stderr %q", status, note)
+	}
+	if !strings.Contains(out, "objects deleted: 0, 0 bytes\n") {
+		t.Errorf("dry run stdout = %q", out)
+	}
+
+	status, out, note = sweepCache(t, c, c.Dir)
+	if status != 0 || note != "" {
+		t.Errorf("sweep: status %d, stderr %q", status, note)
+	}
+	if !strings.Contains(out, "objects deleted: 0, 0 bytes\n") {
+		t.Errorf("sweep stdout = %q", out)
+	}
+	if !c.Has("nix-cache-info") || c.Has("locks/sweep") {
+		t.Error("nix-cache-info is gone or the sweep left its lock")
+	}
+}
+
 func TestSweepAges(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

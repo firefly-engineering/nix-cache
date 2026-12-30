@@ -4,6 +4,7 @@ package sweep
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -22,7 +23,13 @@ type Options struct {
 	Grace time.Duration
 	// DryRun deletes nothing and reports what a real run would.
 	DryRun bool
+	// DeleteUnrooted lets a sweep delete narinfos even when no path is marked.
+	DeleteUnrooted bool
 }
+
+// ErrUnrooted is returned when no path is marked and a sweep would delete at least one narinfo,
+// unless Options.DeleteUnrooted is set.
+var ErrUnrooted = errors.New("no path is marked")
 
 // Report is what a sweep did, or what a dry run would have done.
 type Report struct {
@@ -34,6 +41,9 @@ type Report struct {
 	Deleted []Deleted
 	// Missing are the paths a kept root or a marked path names that the cache does not have.
 	Missing []Missing
+	// WouldRefuse is true on a dry run that a real sweep with the same options would refuse
+	// with ErrUnrooted.
+	WouldRefuse bool
 }
 
 // Deleted is one deleted object.
@@ -62,8 +72,10 @@ func (r Report) Bytes() int64 {
 
 // Sweep deletes, among the objects older than the grace period, the narinfos no kept root reaches,
 // then the NARs no remaining narinfo names, then the roots files not kept. It decides everything
-// before it deletes anything, and an object it cannot make sense of stops it there. When a deletion
-// fails it stops, and the report holds what was deleted until then.
+// before it deletes anything, and an object it cannot make sense of stops it there. When no path is
+// marked and at least one narinfo would be deleted, a real sweep refuses with ErrUnrooted and
+// deletes nothing, unless Options.DeleteUnrooted is set. When a deletion fails it stops, and the
+// report holds what was deleted until then.
 //
 // It takes no lock: a caller that shares the cache with pushes holds one around it.
 func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts Options) (Report, error) {
@@ -95,6 +107,7 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 
 	expired := func(o storage.Object) bool { return now.Sub(o.Created) > opts.Grace }
 	var doomed []Deleted
+	doomedNarinfos := 0
 	named := map[string]bool{} // the NARs the remaining narinfos name
 	for _, o := range c.narinfos {
 		info := infos[o.Key]
@@ -102,6 +115,7 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 			named[info.URL] = true
 			continue
 		}
+		doomedNarinfos++
 		doomed = append(doomed, Deleted{Key: o.Key, Size: o.Size, StorePath: info.StorePath})
 	}
 	for _, o := range c.nars {
@@ -115,9 +129,18 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 		}
 	}
 
+	refuse := len(marked) == 0 && doomedNarinfos > 0 && !opts.DeleteUnrooted
 	if opts.DryRun {
 		report.Deleted = doomed
+		report.WouldRefuse = refuse
 		return report, nil
+	}
+	if refuse {
+		noun := "narinfos"
+		if doomedNarinfos == 1 {
+			noun = "narinfo"
+		}
+		return report, fmt.Errorf("%w: refusing to delete %d %s", ErrUnrooted, doomedNarinfos, noun)
 	}
 	for _, d := range doomed {
 		if err := st.Delete(ctx, d.Key); err != nil {
