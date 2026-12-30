@@ -1,0 +1,34 @@
+name: nix-cache substituter
+description: Make the job's Nix read from the organisation's cache. Use it after Nix is installed.
+
+# The one place the hostname and the public key are written for workflows (docs/cache.md has them
+# for people). A flake's `nixConfig` cannot take them from here: Nix wants literals there.
+outputs:
+  substituter:
+    description: The cache's URL.
+    value: ${{ steps.conf.outputs.substituter }}
+  public-key:
+    description: The key the cache's paths are signed with.
+    value: ${{ steps.conf.outputs.public-key }}
+
+runs:
+  using: composite
+  steps:
+    # The user's nix.conf, not NIX_CONFIG: a later step that sets NIX_CONFIG would replace ours.
+    # The daemon takes these from a trusted user only, which the usual installers make the runner.
+    - id: conf
+      shell: bash
+      env:
+        SUBSTITUTER: https://nix-cache.firefly.engineering
+        PUBLIC_KEY: nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=
+      run: |
+        conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix"
+        mkdir -p "$conf"
+        {
+          echo "extra-substituters = $SUBSTITUTER"
+          echo "extra-trusted-public-keys = $PUBLIC_KEY"
+        } >> "$conf/nix.conf"
+        {
+          echo "substituter=$SUBSTITUTER"
+          echo "public-key=$PUBLIC_KEY"
+        } >> "$GITHUB_OUTPUT"

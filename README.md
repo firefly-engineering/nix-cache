@@ -34,7 +34,14 @@ Outside GitHub Actions, `nix-cache push` does the same: see `nix-cache help`.
 
 ## Read from the cache
 
-Two lines in `nix.conf`:
+In a workflow, after Nix is installed and before anything is built:
+
+```yaml
+- uses: firefly-engineering/nix-cache/substituter@main
+```
+
+Its outputs `substituter` and `public-key` give the two values to a step that needs them. On a
+machine, two lines in `nix.conf`:
 
 ```
 extra-substituters = https://nix-cache.firefly.engineering
