@@ -79,6 +79,12 @@ Inputs: the store paths to push, the bucket's URL and credentials, the signing k
 A push whose job is killed leaves its lock. A lock older than the longest allowed job (`--stale`,
 6 hours) is stale, and a sweep ignores and removes it.
 
+Pushes and the sweep each have their own bucket credential, so either can be revoked alone. Both
+may delete objects: the bucket host has no long-lived token that writes without deleting, and a
+push deletes its own lock. Only the sweep removes cache objects and roots files, as a rule of the
+code and not of the key. A leaked push key can write, overwrite and delete any object in the
+bucket, but not sign a path.
+
 ## 6. Sweep
 
 1. Create `locks/sweep` only if it does not exist (a conditional write); stop if it does, and say
@@ -135,7 +141,7 @@ GitHub Actions workflow, free for a public repository.
 |---|---|---|
 | 1 | Where the bucket lives | Cloudflare R2: no download fee, and Nix's S3 store is commonly used with it. GCS works the same way at about 20 times the cost at 200 GB of downloads; that Nix works with GCS's S3 interface is not confirmed in Google's documentation. |
 | 2 | The public hostname | a subdomain of a zone the organisation already has; R2 throttles its default hostname |
-| 3 | Where the sweep runs | a weekly workflow in this repository, with a key of its own that may delete; push keys may not |
+| 3 | Where the sweep runs | a weekly workflow in this repository, with a credential of its own separate from the push key; both may delete objects (see section 5) |
 | 4 | The language of `sweep` | Go: one static binary, built by the toolchain `toolbox` already provides |
 | 5 | Retention and grace | 30 days and 7 days |
 | 6 | When Cachix is dropped | after two weeks of both, once a fresh runner substitutes a whole dev shell from the new cache |
