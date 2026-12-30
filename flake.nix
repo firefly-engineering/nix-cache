@@ -76,6 +76,8 @@
               # Its treefmt is the flake's formatter (toolbox's nixfmt-tree): `just fmt` calls it.
               tb.nix-toolchain
               tb.vcs-toolchain
+              # Taken from nixpkgs instead of toolbox: toolbox's nix is not in a binary cache.
+              pkgs.nix
             ];
           };
         }

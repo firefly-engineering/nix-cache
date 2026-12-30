@@ -22,7 +22,8 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 ## Development
 
 - `direnv allow` or `nix develop`: the toolchain comes from toolbox (`go-toolchain`, `just`,
-  `nix-toolchain`, `vcs-toolchain`). Add tools there, not ad hoc.
+  `nix-toolchain`, `vcs-toolchain`). Add tools there, not ad hoc. Exception: `nix` comes from the
+  flake's pinned `nixpkgs` because toolbox's `nix` is not in a binary cache.
 - `just check` runs fmt-check, lint and tests; `just flake-check` runs `nix flake check`.
   CI runs both.
 - Every x86_64 Linux CI job uses `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}`, never a
