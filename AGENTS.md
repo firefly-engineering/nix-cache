@@ -12,9 +12,11 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 | `cmd/nix-cache/` | the binary's entry point: arguments in, report out |
 | `internal/storage/` | what a cache is stored in: the interface, a directory, and an S3 bucket |
 | `internal/narinfo/` | the narinfo parser |
+| `internal/push/` | the push: lock, roots file, `nix copy` |
 | `internal/sweep/` | the sweep |
 | `internal/lock/` | the locks between pushes and a sweep |
 | `internal/cachetest/` | caches for tests, built by the real `nix` on `PATH`, and an S3 server in process |
+| `action.yml`, `action/push.sh` | the GitHub action around `nix-cache push`, for other repositories |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
 | `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |

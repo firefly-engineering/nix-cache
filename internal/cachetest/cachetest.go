@@ -41,20 +41,29 @@ func New(t *testing.T) *Cache {
 // Two paths of the same content and references have the same NAR.
 func (c *Cache) Add(name, content string, references ...string) string {
 	c.t.Helper()
-	expr := `builtins.toFile "` + name + `" "` + content
-	for _, ref := range references {
-		expr += ` ${builtins.storePath "` + ref + `"}`
-	}
 	before := c.objects()
-	storePath := c.nix("eval", "--store", c.store(), "--impure", "--raw", "--expr", expr+`"`)
-	c.nix("copy", "--from", c.store(), "--to", "file://"+c.Dir, storePath)
+	storePath := c.Build(name, content, references...)
+	c.Nix("copy", "--from", c.store(), "--to", "file://"+c.Dir, storePath)
 	for key := range c.objects() {
 		if _, ok := before[key]; !ok {
-			c.age(key, 0)
+			c.AgeObject(key, 0)
 		}
 	}
 	return storePath
 }
+
+// Build adds a store path as Add does, to the test's store and not to the cache.
+func (c *Cache) Build(name, content string, references ...string) string {
+	c.t.Helper()
+	expr := `builtins.toFile "` + name + `" "` + content
+	for _, ref := range references {
+		expr += ` ${builtins.storePath "` + ref + `"}`
+	}
+	return c.Nix("eval", "--store", c.store(), "--impure", "--raw", "--expr", expr+`"`)
+}
+
+// Env returns the environment for a Nix whose store is the test's.
+func (c *Cache) Env() []string { return append(c.env(), "NIX_REMOTE="+c.store()) }
 
 // Roots writes the roots file roots/<name>, of that age.
 func (c *Cache) Roots(name string, age time.Duration, storePaths ...string) {
@@ -66,15 +75,15 @@ func (c *Cache) Roots(name string, age time.Duration, storePaths ...string) {
 	if err := os.WriteFile(file, []byte(strings.Join(storePaths, "\n")+"\n"), 0o600); err != nil {
 		c.t.Fatal(err)
 	}
-	c.age("roots/"+name, age)
+	c.AgeObject("roots/"+name, age)
 }
 
 // Age sets the age of the narinfo and of the NAR of each store path.
 func (c *Cache) Age(age time.Duration, storePaths ...string) {
 	c.t.Helper()
 	for _, p := range storePaths {
-		c.age(c.Narinfo(p), age)
-		c.age(c.NAR(p), age)
+		c.AgeObject(c.Narinfo(p), age)
+		c.AgeObject(c.NAR(p), age)
 	}
 }
 
@@ -139,23 +148,18 @@ func (c *Cache) CheckFetches(storePath string) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	c.nix("copy", "--no-check-sigs", "--from", "file://"+c.Dir, "--to", store, storePath)
+	c.Nix("copy", "--no-check-sigs", "--from", "file://"+c.Dir, "--to", store, storePath)
 }
 
 func (c *Cache) store() string { return filepath.Join(c.home, "store") }
 
-// nix runs Nix with none of the user's configuration, and returns its output.
-func (c *Cache) nix(args ...string) string {
+// Nix runs Nix with none of the user's configuration, and returns its output.
+func (c *Cache) Nix(args ...string) string {
 	c.t.Helper()
 	// A missing nix fails the test: a skip would pass CI having tested nothing.
 	cmd := exec.CommandContext(c.t.Context(), "nix", args...)
 	cmd.Dir = c.home
-	cmd.Env = []string{
-		"HOME=" + c.home,
-		"TMPDIR=" + c.home,
-		"NIX_CONF_DIR=" + c.home,
-		"NIX_CONFIG=experimental-features = nix-command\nsubstituters =",
-	}
+	cmd.Env = c.env()
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -165,7 +169,18 @@ func (c *Cache) nix(args ...string) string {
 	return string(out)
 }
 
-func (c *Cache) age(key string, age time.Duration) {
+// env has none of the user's configuration.
+func (c *Cache) env() []string {
+	return []string{
+		"HOME=" + c.home,
+		"TMPDIR=" + c.home,
+		"NIX_CONF_DIR=" + c.home,
+		"NIX_CONFIG=experimental-features = nix-command\nsubstituters =",
+	}
+}
+
+// AgeObject sets the age of one object.
+func (c *Cache) AgeObject(key string, age time.Duration) {
 	c.t.Helper()
 	created := Now.Add(-age)
 	if err := os.Chtimes(filepath.Join(c.Dir, key), created, created); err != nil {

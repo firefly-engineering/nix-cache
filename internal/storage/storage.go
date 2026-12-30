@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// RootsPrefix starts the key of every roots file of a cache: a push writes them, a sweep reads them.
+const RootsPrefix = "roots/"
+
 // Object is one stored object, without its content.
 type Object struct {
 	Key     string

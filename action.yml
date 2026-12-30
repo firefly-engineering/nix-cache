@@ -1,0 +1,44 @@
+name: nix-cache push
+description: Push the closures a job built to a Nix binary cache on a plain bucket.
+
+inputs:
+  paths:
+    description: The store paths to push, one per line.
+    default: ""
+  require-paths:
+    description: Fail when there is no path, instead of pushing nothing ("true" or "false").
+    default: "false"
+  cache:
+    description: The bucket, as s3://<bucket>?endpoint=<host>&region=<region>.
+    required: true
+  access-key-id:
+    description: The id of a key that may read, write and delete the bucket's objects.
+    required: true
+  secret-access-key:
+    description: The secret of that key.
+    required: true
+  signing-key:
+    description: The secret key that signs the paths, as `nix key generate-secret` prints it.
+    required: true
+  name:
+    description: >-
+      Tells this push from another of the same job, or of the same reusable workflow called twice in
+      one run. Two pushes of a commit must not have the same workflow, job, matrix values and name:
+      the second would replace the first's roots. Keep it the same from one commit to the next.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # The inputs reach the script as environment variables: none is ever part of a command line.
+    - shell: bash
+      run: exec "$GITHUB_ACTION_PATH/action/push.sh"
+      env:
+        PUSH_PATHS: ${{ inputs.paths }}
+        PUSH_REQUIRE_PATHS: ${{ inputs.require-paths }}
+        PUSH_CACHE: ${{ inputs.cache }}
+        PUSH_NAME: ${{ inputs.name }}
+        PUSH_MATRIX: ${{ toJSON(matrix) }}
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+        NIX_CACHE_SIGNING_KEY: ${{ inputs.signing-key }}

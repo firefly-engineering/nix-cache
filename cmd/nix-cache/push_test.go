@@ -1,0 +1,458 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/firefly-engineering/nix-cache/internal/cachetest"
+	"github.com/firefly-engineering/nix-cache/internal/storage"
+)
+
+// pushSystem is the surroundings of a push to c, whose Nix has the test's store.
+func pushSystem(t *testing.T, c *cachetest.Cache, stdin string) system {
+	t.Helper()
+	sys := testSystem(filepath.Dir(c.Dir))
+	sys.environ = append(c.Env(), "PATH="+os.Getenv("PATH"))
+	sys.lookPath = exec.LookPath
+	sys.tempDir = t.TempDir()
+	sys.in = strings.NewReader(stdin)
+	return sys
+}
+
+// withVar adds a variable to the environment.
+func withVar(sys system, name, value string) system {
+	getenv := sys.getenv
+	sys.getenv = func(n string) string {
+		if n == name {
+			return value
+		}
+		return getenv(n)
+	}
+	sys.environ = append(slices.Clone(sys.environ), name+"="+value)
+	return sys
+}
+
+// pushArgs are the arguments of a push of commit to the cache to.
+func pushArgs(to, commit string, more ...string) []string {
+	return append([]string{
+		"push", "--to", to, "--repo", "o/r", "--ref", "refs/heads/main",
+		"--commit", commit, "--job", "job", "--run-id", "run-" + commit,
+	}, more...)
+}
+
+func runIn(t *testing.T, sys system, args []string) (status int, out, errw string) {
+	t.Helper()
+	var o, e bytes.Buffer
+	status = run(t.Context(), args, sys, &o, &e)
+	return status, o.String(), e.String()
+}
+
+// fakeNix returns a program that runs script in place of Nix.
+func fakeNix(t *testing.T, script string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "nix")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil { //nolint:gosec // a program
+		t.Fatal(err)
+	}
+	return file
+}
+
+const rootsOf1 = "roots/o/r/refs/heads/main/1-job"
+
+func readObject(t *testing.T, c *cachetest.Cache, key string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(c.Dir, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// checkEmpty fails the test if dir, which holds the signing key during a copy, holds anything.
+func checkEmpty(t *testing.T, dir string) {
+	t.Helper()
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Errorf("the temporary directory holds %v (%v)", left, err)
+	}
+}
+
+func TestPush(t *testing.T) {
+	t.Parallel()
+	for _, stdin := range []bool{false, true} {
+		c := cachetest.New(t)
+		dep := c.Build("dep", "dep")
+		a, b := c.Build("a", "a", dep), c.Build("b", "b")
+		args, in := pushArgs("file://"+c.Dir, "1", a, b, a), ""
+		if stdin {
+			args, in = pushArgs(c.Dir, "1"), a+"\n\n"+b+"\n"+a
+		}
+		status, out, errw := runIn(t, pushSystem(t, c, in), args)
+		if status != 0 || !strings.Contains(out, "pushed: 2 roots, in "+rootsOf1) {
+			t.Fatalf("status %d, stdout %q, stderr %q", status, out, errw)
+		}
+		if got := readObject(t, c, rootsOf1); got != a+"\n"+b+"\n" {
+			t.Errorf("the roots file holds %q", got)
+		}
+		for _, p := range []string{a, b, dep} {
+			c.CheckFetches(p)
+		}
+		if c.Has("locks/push/run-1") {
+			t.Error("the push left its lock")
+		}
+	}
+}
+
+func TestPushSigns(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	p := c.Build("signed", "signed")
+	secret := strings.TrimSpace(c.Nix("key", "generate-secret", "--key-name", "test-1"))
+	sys := withVar(pushSystem(t, c, p), signingKeyVar, secret)
+	if status, _, errw := runIn(t, sys, pushArgs(c.Dir, "1")); status != 0 || strings.Contains(errw, "not set") {
+		t.Fatalf("status %d, stderr %q", status, errw)
+	}
+	if info := readObject(t, c, c.Narinfo(p)); !strings.Contains(info, "\nSig: test-1:") {
+		t.Errorf("the narinfo is not signed:\n%s", info)
+	}
+	checkEmpty(t, sys.tempDir)
+}
+
+func TestPushGivesNixTheRootsAndNoSecret(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	p := c.Build("p", "p")
+	// The roots file and the lock are there when the copy starts, and the key only in a file.
+	nix := fakeNix(t, `
+test "$(cat "$CACHE/`+rootsOf1+`")" = "`+p+`" || { echo no roots file; exit 1; }
+test -e "$CACHE/locks/push/run-1" || { echo no lock; exit 1; }
+test "$(cat)" = "`+p+`" || { echo no path on stdin; exit 1; }
+test "$AWS_SECRET_ACCESS_KEY" = "bucket secret" || { echo no credentials; exit 1; }
+if env | grep "signing secret"; then exit 1; fi
+echo "args: $*"
+for arg; do case $arg in *secret-key=*) cat "$(echo "${arg#*secret-key=}" | sed s,%2F,/,g)";; esac; done | grep -q "signing secret" || exit 1
+`)
+	sys := withVar(pushSystem(t, c, p), signingKeyVar, "signing secret")
+	sys = withVar(sys, "AWS_SECRET_ACCESS_KEY", "bucket secret")
+	sys.environ = append(sys.environ, "CACHE="+c.Dir)
+	status, _, errw := runIn(t, sys, pushArgs(c.Dir, "1", "--nix", nix))
+	if status != 0 || !strings.Contains(errw, "copy --to file://"+c.Dir+"?secret-key=") {
+		t.Errorf("status %d, stderr %q", status, errw)
+	}
+	if strings.Contains(errw, "bucket secret") || strings.Contains(errw, "signing secret") {
+		t.Errorf("a secret is on the command line: %q", errw)
+	}
+	checkEmpty(t, sys.tempDir)
+}
+
+func TestFailedCopyLeavesNoLock(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	sys := withVar(pushSystem(t, c, c.Build("p", "p")), signingKeyVar, "key")
+	status, out, errw := runIn(t, sys, pushArgs(c.Dir, "1", "--nix", fakeNix(t, "echo broken >&2; exit 3")))
+	if status != 1 || out != "" || !strings.Contains(errw, "broken") || !strings.Contains(errw, "nix copy") {
+		t.Errorf("status %d, stdout %q, stderr %q", status, out, errw)
+	}
+	if c.Has("locks/push/run-1") || !c.Has(rootsOf1) {
+		t.Error("the push left its lock, or no roots file")
+	}
+	checkEmpty(t, sys.tempDir)
+}
+
+func TestPushGivesUpOnASweep(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	addLock(t, c, "locks/sweep", "someone", time.Minute)
+	before := c.Snapshot()
+	start := time.Now()
+	status, _, errw := runIn(t, pushSystem(t, c, c.Build("p", "p")), pushArgs(c.Dir, "1", "--wait=200ms"))
+	if status != 1 || !strings.Contains(errw, "nothing was pushed") || !strings.Contains(errw, "someone") {
+		t.Errorf("status %d, stderr %q", status, errw)
+	}
+	if time.Since(start) < 200*time.Millisecond {
+		t.Error("the push did not wait")
+	}
+	if after := c.Snapshot(); len(after) != len(before) {
+		t.Errorf("the push wrote: %v", after)
+	}
+}
+
+func TestSignalledPushLeavesNoLock(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	p := c.Build("p", "p")
+	temp := t.TempDir()
+	started := filepath.Join(t.TempDir(), "started")
+	nix := fakeNix(t, "touch "+started+"; exec sleep 60")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), self, pushArgs(c.Dir, "1", "--nix", nix, p)...) //nolint:gosec // the test itself
+	cmd.Env = []string{asProgram + "=1", "TMPDIR=" + temp, signingKeyVar + "=key", "PATH=" + os.Getenv("PATH")}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Since(start) > 30*time.Second {
+			cmd.Process.Kill() //nolint:errcheck // the test has failed
+			t.Fatal("the push did not start its copy")
+		}
+	}
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("the push ended with %v, want status 1", err)
+	}
+	if c.Has("locks/push/run-1") {
+		t.Error("the push left its lock")
+	}
+	checkEmpty(t, temp)
+}
+
+func TestSweepAfterTwoPushes(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	shared := c.Build("shared", "shared")
+	older, newer := c.Build("older", "older", shared), c.Build("newer", "newer", shared)
+	for commit, p := range map[string]string{"1": older, "2": newer} {
+		if status, _, errw := runIn(t, pushSystem(t, c, p), pushArgs(c.Dir, commit)); status != 0 {
+			t.Fatalf("push of %s: status %d, stderr %q", commit, status, errw)
+		}
+	}
+	rootsOf2 := "roots/o/r/refs/heads/main/2-job"
+	c.AgeObject(rootsOf1, 60*day)
+	c.AgeObject(rootsOf2, 50*day)
+	c.Age(50*day, shared, older, newer)
+	gone := []string{c.Narinfo(older), c.NAR(older), rootsOf1}
+
+	if status, _, errw := sweepCache(t, c, "--wait=0s", c.Dir); status != 0 {
+		t.Fatalf("sweep: status %d, stderr %q", status, errw)
+	}
+	for _, key := range gone {
+		if c.Has(key) {
+			t.Errorf("%s is still there", key)
+		}
+	}
+	if !c.Has(rootsOf2) {
+		t.Error("the newer roots file is gone")
+	}
+	c.CheckFetches(newer)
+}
+
+func TestPushToABucket(t *testing.T) {
+	t.Parallel()
+	bucket := cachetest.NewBucket(t)
+	c := cachetest.New(t)
+	p := c.Build("p", "p")
+	sys := pushSystem(t, c, p)
+	sys = withVar(withVar(sys, "AWS_ACCESS_KEY_ID", "id"), "AWS_SECRET_ACCESS_KEY", "secret")
+	sys = withVar(sys, signingKeyVar, strings.TrimSpace(c.Nix("key", "generate-secret", "--key-name", "test-1")))
+	to := "s3://" + bucket.Config.Bucket + "?region=auto&endpoint=" + url.QueryEscape(bucket.Config.Endpoint)
+	if status, _, errw := runIn(t, sys, pushArgs(to, "1")); status != 0 {
+		t.Fatalf("status %d, stderr %q", status, errw)
+	}
+	st := storage.NewS3(bucket.Config)
+	if data, err := st.Read(t.Context(), rootsOf1); err != nil || string(data) != p+"\n" {
+		t.Errorf("the roots file holds %q (%v)", data, err)
+	}
+	if data, err := st.Read(t.Context(), c.Narinfo(p)); err != nil || !strings.Contains(string(data), "\nSig: test-1:") {
+		t.Errorf("the narinfo is %q (%v), want it signed", data, err)
+	}
+	if locks, err := st.List(t.Context(), "locks/"); err != nil || len(locks) != 0 {
+		t.Errorf("locks left: %v (%v)", locks, err)
+	}
+
+	// Nix remembers that the path was there. A sweep has deleted it since.
+	if err := st.Delete(t.Context(), c.Narinfo(p)); err != nil {
+		t.Fatal(err)
+	}
+	sys.in = strings.NewReader(p)
+	if status, _, errw := runIn(t, sys, pushArgs(to, "2")); status != 0 {
+		t.Fatalf("second push: status %d, stderr %q", status, errw)
+	}
+	if _, err := st.Read(t.Context(), c.Narinfo(p)); err != nil {
+		t.Errorf("the second push skipped a path that is gone: %v", err)
+	}
+}
+
+func TestPushOfNothing(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	if status, _, errw := runIn(t, pushSystem(t, c, "\n \n"), pushArgs(c.Dir, "1")); status != 0 || !strings.Contains(errw, "no store path") {
+		t.Errorf("status %d, stderr %q", status, errw)
+	}
+	if status, _, errw := runIn(t, pushSystem(t, c, ""), pushArgs(c.Dir, "1", "--require-paths")); status != 1 || !strings.Contains(errw, "no store path") {
+		t.Errorf("with --require-paths: status %d, stderr %q", status, errw)
+	}
+	if left := c.Snapshot(); len(left) != 0 {
+		t.Errorf("the push wrote %v", left)
+	}
+}
+
+func TestPushRefuses(t *testing.T) {
+	t.Parallel()
+	const p = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-p"
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		status int
+		err    string
+	}{
+		{"missing flags", []string{"push", "--to=c", "--ref=main", p}, 2, "--commit, --job, --repo, --run-id"},
+		{"a repo with no owner", pushArgs("c", "1", "--repo=r", p), 2, "<owner>/<repo>"},
+		{"a commit with a dash", pushArgs("c", "a-b", p), 2, "a-b"},
+		{"a job with a slash", pushArgs("c", "1", "--job=a/b", p), 2, "a/b"},
+		{"a ref that leaves its place", pushArgs("c", "1", "--ref=../../x", p), 2, "../../x"},
+		{"a cache it cannot write", pushArgs("https://host", "1", p), 2, "https://host"},
+		{"a relative path", pushArgs("c", "1", "result"), 2, "result"},
+		{"a file of a store path", pushArgs("c", "1", p+"/bin/p"), 2, "/bin/p"},
+		{"an output of a derivation", pushArgs("c", "1", p+"^out"), 2, "^out"},
+		{"a lock id with a slash", pushArgs(".", "1", "--run-id=a/b", p), 1, "a/b"},
+		{"a Nix there is not", pushArgs(".", "1", "--nix=no-such-nix", p), 1, "no-such-nix"},
+		{"an absent directory", pushArgs("absent", "1", p), 1, "absent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sys := testSystem(t.TempDir())
+			sys.lookPath = func(name string) (string, error) {
+				if name == "nix" {
+					return "/nowhere/nix", nil
+				}
+				return "", errors.New("not found: " + name)
+			}
+			status, out, errw := runIn(t, sys, tc.args)
+			if status != tc.status || out != "" || !strings.Contains(errw, tc.err) {
+				t.Errorf("status %d, stdout %q, stderr %q, want %d and %q", status, out, errw, tc.status, tc.err)
+			}
+			if left, err := os.ReadDir(sys.dir); err != nil || len(left) != 0 {
+				t.Errorf("the push wrote %v (%v)", left, err)
+			}
+		})
+	}
+}
+
+func TestCancelledReadOfPaths(t *testing.T) {
+	t.Parallel()
+	r, w, err := os.Pipe() // a terminal nobody types at
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close() //nolint:errcheck // nothing is written
+	sys := testSystem(t.TempDir())
+	sys.in = r
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out, errw bytes.Buffer
+	if status := run(ctx, pushArgs(".", "1"), sys, &out, &errw); status != 1 {
+		t.Errorf("status %d, stderr %q", status, errw.String())
+	}
+}
+
+// TestActionScript runs the action's script with a Nix that builds a nix-cache that prints its
+// arguments.
+func TestActionScript(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "action", "push.sh")
+	if _, err := os.ReadFile(script); err != nil { // and makes the test's cached result depend on it
+		t.Fatal(err)
+	}
+	pkg := t.TempDir()
+	program := fakeNix(t, `printf '%s\n' "$@"; echo "stdin: $(cat)"`)
+	if err := os.Mkdir(filepath.Join(pkg, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(program, filepath.Join(pkg, "bin", "nix-cache")); err != nil {
+		t.Fatal(err)
+	}
+	nix := fakeNix(t, `if env | grep -q "a secret"; then exit 1; fi; echo `+pkg)
+
+	push := func(env map[string]string) map[string]string {
+		t.Helper()
+		all := map[string]string{
+			"PATH": filepath.Dir(nix) + ":" + os.Getenv("PATH"), "RUNNER_TEMP": t.TempDir(), "GITHUB_ACTION_PATH": root,
+			"GITHUB_WORKFLOW": "CI: build / test", "GITHUB_JOB": "build", "GITHUB_REPOSITORY": "o/r",
+			"GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "c1", "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1",
+			"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "PUSH_MATRIX": "null", "PUSH_NAME": "",
+			"PUSH_PATHS": "/p", "PUSH_REQUIRE_PATHS": "false", "PUSH_CACHE": "s3://b?region=auto",
+			"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "a secret", "NIX_CACHE_SIGNING_KEY": "a secret",
+		}
+		for name, value := range env {
+			all[name] = value
+		}
+		cmd := exec.CommandContext(t.Context(), script) //nolint:gosec // the action's script
+		for name, value := range all {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		if !strings.Contains(string(out), "stdin: /p\n") || strings.Contains(string(out), "a secret") {
+			t.Errorf("the action runs nix-cache with %s", out)
+		}
+		flags := map[string]string{}
+		lines := strings.Split(string(out), "\n")
+		for i, line := range lines[:len(lines)-1] {
+			if strings.HasPrefix(line, "--") {
+				flags[line] = lines[i+1]
+			}
+		}
+		return flags
+	}
+
+	base := push(nil)
+	for name, want := range map[string]string{
+		"--to": "s3://b?region=auto", "--repo": "o/r", "--ref": "refs/heads/main", "--commit": "c1",
+	} {
+		if base[name] != want {
+			t.Errorf("%s is %q, want %q", name, base[name], want)
+		}
+	}
+	if job := base["--job"]; !strings.HasPrefix(job, "build-Linux-X64-") || strings.Contains(job, "/") {
+		t.Errorf("--job is %q", job)
+	}
+	if _, required := base["--require-paths"]; required {
+		t.Error("paths are required by default")
+	}
+
+	next := push(map[string]string{"GITHUB_SHA": "c2", "GITHUB_RUN_ID": "8", "PUSH_REQUIRE_PATHS": "true"})
+	if next["--job"] != base["--job"] {
+		t.Errorf("--job is %q, then %q at the next commit", base["--job"], next["--job"])
+	}
+	if _, required := next["--require-paths"]; !required {
+		t.Error("require-paths is lost")
+	}
+
+	jobs, ids := map[string]bool{base["--job"]: true}, map[string]bool{base["--run-id"]: true}
+	others := []map[string]string{
+		{"PUSH_MATRIX": `{"system":"a"}`},
+		{"PUSH_MATRIX": `{"system":"b"}`},
+		{"GITHUB_WORKFLOW": "release"},
+		{"PUSH_NAME": "docs"},
+	}
+	for _, env := range others {
+		flags := push(env)
+		jobs[flags["--job"]], ids[flags["--run-id"]] = true, true
+	}
+	if want := 1 + len(others); len(jobs) != want || len(ids) != want {
+		t.Errorf("%d pushes of one commit have the jobs %v and the lock ids %v", want, jobs, ids)
+	}
+}

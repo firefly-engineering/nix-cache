@@ -21,13 +21,7 @@ const day = 24 * time.Hour
 // one, and all else to errw.
 func runSweep(ctx context.Context, args []string, sys system, out, errw io.Writer) int {
 	opts := sweep.Options{Retention: 30 * day, Grace: 7 * day}
-	locks := lock.Locks{
-		Clock:  sys.clock,
-		Holder: sys.holder,
-		Stale:  6 * time.Hour, // the longest job GitHub Actions allows on its own runners
-		Wait:   time.Hour,
-		Note:   func(text string) { say(errw, "nix-cache: "+text+"\n", 0) },
-	}
+	locks := newLocks(sys, errw)
 	var breakLock bool
 	flags := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // fail says it
@@ -74,6 +68,17 @@ func runSweep(ctx context.Context, args []string, sys system, out, errw io.Write
 		say(out, render(report), 0)
 	}
 	return fail(errw, err, 1)
+}
+
+// newLocks returns the locks as a command takes them by default, without the cache they are in.
+func newLocks(sys system, errw io.Writer) lock.Locks {
+	return lock.Locks{
+		Clock:  sys.clock,
+		Holder: sys.holder,
+		Stale:  6 * time.Hour, // the longest job GitHub Actions allows on its own runners
+		Wait:   time.Hour,
+		Note:   func(text string) { say(errw, "nix-cache: "+text+"\n", 0) },
+	}
 }
 
 // lockedSweep sweeps under the lock of a sweep, which it releases whatever happens.

@@ -53,3 +53,41 @@ jobs:
           GOCACHEPROG: ""
           GOCACHE: ${{ runner.temp }}/go-build
           GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint
+
+  # The action as another repository uses it, from this commit, with a directory for a bucket.
+  action:
+    name: push action
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v22
+        with:
+          extra-conf: |
+            extra-substituters = https://firefly-toolbox.cachix.org
+            extra-trusted-public-keys = firefly-toolbox.cachix.org-1:4RgCoc0+CS7QhRarG109VmWlnlYi+rQ5JYrCsRP5aK8=
+      - id: setup
+        run: |
+          mkdir "$RUNNER_TEMP/cache"
+          echo pushed > "$RUNNER_TEMP/pushed"
+          key=$(nix key generate-secret --key-name ci-1)
+          echo "::add-mask::$key"
+          {
+            echo "path=$(nix store add "$RUNNER_TEMP/pushed")"
+            echo "key=$key"
+          } >> "$GITHUB_OUTPUT"
+      - uses: ./
+        with:
+          paths: ${{ steps.setup.outputs.path }}
+          require-paths: "true"
+          cache: file://${{ runner.temp }}/cache
+          access-key-id: unused
+          secret-access-key: unused
+          signing-key: ${{ steps.setup.outputs.key }}
+      - name: The cache holds the signed path and its roots file, and no lock
+        env:
+          STORE_PATH: ${{ steps.setup.outputs.path }}
+        run: |
+          nix copy --no-check-sigs --from "file://$RUNNER_TEMP/cache" --to "$RUNNER_TEMP/store" "$STORE_PATH"
+          grep '^Sig: ci-1:' "$RUNNER_TEMP"/cache/*.narinfo
+          grep -rxF "$STORE_PATH" "$RUNNER_TEMP/cache/roots/$GITHUB_REPOSITORY/$GITHUB_REF"
+          test -z "$(find "$RUNNER_TEMP/cache/locks" -type f)"
