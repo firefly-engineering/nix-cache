@@ -1,0 +1,38 @@
+# What the design assumes of the bucket's host, shown on the real bucket: a create-only write, no
+# object versions, a copy inside the bucket, and a delete. Run by hand; it leaves no object.
+name: prove bucket
+on:
+  workflow_dispatch:
+jobs:
+  prove:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          ID: ${{ secrets.NIX_CACHE_PUSH_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.NIX_CACHE_PUSH_SECRET_ACCESS_KEY }}
+          BASE: https://2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com/nix-cache
+          KEY: proof/${{ github.run_id }}
+        run: |
+          curl --version | head -1
+          echo body > body
+          # The credentials go through curl's config on stdin, never a command line.
+          s3() { printf 'user = "%s:%s"\n' "$ID" "$SECRET" | curl -sS -K - --aws-sigv4 "aws:amz:auto:s3" -o out -w '%{http_code}\n' "$@"; head -c 400 out; echo; }
+          echo "== 1. create only if absent: the key does not exist"
+          s3 -T body -H 'If-None-Match: *' "$BASE/$KEY"
+          echo "== 2. create only if absent: the key exists"
+          s3 -T body -H 'If-None-Match: *' "$BASE/$KEY"
+          echo "== 3. list the bucket's object versions"
+          s3 "$BASE?versions&prefix=$KEY"
+          echo "== 4. copy to trash/ inside the bucket"
+          s3 -X PUT -H "x-amz-copy-source: /nix-cache/$KEY" "$BASE/trash/$KEY"
+          echo "== 5. delete the original"
+          s3 -X DELETE "$BASE/$KEY"
+          echo "== 6. read the original after the delete"
+          s3 "$BASE/$KEY"
+          echo "== 7. read the copy in trash/"
+          s3 "$BASE/trash/$KEY"
+          echo "== 8. delete the copy"
+          s3 -X DELETE "$BASE/trash/$KEY"
+          echo "== 9. list what is left under proof/ and trash/proof/"
+          s3 "$BASE?list-type=2&prefix=proof/"
+          s3 "$BASE?list-type=2&prefix=trash/proof/"
