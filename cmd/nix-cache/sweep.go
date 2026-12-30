@@ -52,7 +52,7 @@ func runSweep(ctx context.Context, args []string, sys system, out, errw io.Write
 
 	var report sweep.Report
 	if opts.DryRun {
-		if say(errw, "dry run: nothing is deleted\n", 0) != 0 {
+		if say(errw, "dry run: nothing is removed\n", 0) != 0 {
 			return 1
 		}
 		report, err = sweep.Sweep(ctx, cache, sys.clock, opts)
@@ -69,8 +69,8 @@ func runSweep(ctx context.Context, args []string, sys system, out, errw io.Write
 		}
 		return say(out, render(report), 0)
 	}
-	// What a sweep deleted before it failed is worth knowing; one that failed earlier did nothing.
-	if len(report.Deleted) > 0 {
+	// What a sweep removed before it failed is worth knowing; one that failed earlier did nothing.
+	if len(report.Removed) > 0 {
 		say(out, render(report), 0)
 	}
 	return fail(errw, err, 1)
@@ -99,7 +99,7 @@ func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts swe
 	defer func() { err = errors.Join(err, held.Release(ctx)) }()
 	report, err = sweep.Sweep(ctx, locks.Storage, locks.Clock, opts)
 	if errors.Is(err, sweep.ErrUnrooted) {
-		err = fmt.Errorf("%w; pass --delete-unrooted to delete anyway", err)
+		err = fmt.Errorf("%w; pass --delete-unrooted to remove them anyway", err)
 	}
 	return report, err
 }
@@ -107,8 +107,8 @@ func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts swe
 // render lays a report out: a line per object and per missing reference, then the totals.
 func render(r sweep.Report) string {
 	var b strings.Builder
-	for _, d := range r.Deleted {
-		fmt.Fprintf(&b, "delete\t%d\t%s", d.Size, d.Key)
+	for _, d := range r.Removed {
+		fmt.Fprintf(&b, "remove\t%d\t%s", d.Size, d.Key)
 		if d.StorePath != "" {
 			fmt.Fprintf(&b, "\t%s", d.StorePath)
 		}
@@ -119,7 +119,7 @@ func render(r sweep.Report) string {
 	}
 	fmt.Fprintf(&b, "roots kept: %d, in %d roots files\n", r.Roots, r.RootsFiles)
 	fmt.Fprintf(&b, "paths marked: %d\n", r.Marked)
-	fmt.Fprintf(&b, "objects deleted: %d, %d bytes\n", len(r.Deleted), r.Bytes())
+	fmt.Fprintf(&b, "objects removed to %s: %d, %d bytes\n", sweep.TrashPrefix, len(r.Removed), r.Bytes())
 	fmt.Fprintf(&b, "missing references: %d\n", len(r.Missing))
 	return b.String()
 }

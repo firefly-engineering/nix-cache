@@ -27,7 +27,7 @@ A Nix binary cache on a plain bucket: see docs/spec.md.
                        copy the closures of store paths to a cache; with no
                        argument, they are read one per line from standard input
   nix-cache sweep [flags] <cache>
-                       delete what no kept root reaches from a cache
+                       move what no kept root reaches to trash/ in the cache
   nix-cache help       print this
   nix-cache version    print the version
 
@@ -43,13 +43,13 @@ push:
 It signs with the secret key in NIX_CACHE_SIGNING_KEY: the key itself, not its file.
 
 sweep:
-  --dry-run            delete nothing, take no lock, report what a sweep would delete
+  --dry-run            remove nothing, take no lock, report what a sweep would remove
   --retention <age>    how long a roots file is kept once its ref and job have a newer one (30d)
-  --grace <age>        the age under which nothing is deleted (7d)
+  --grace <age>        the age under which nothing is removed (7d)
   --wait <age>         how long to wait for the running pushes to end (1h)
   --stale <age>        the age past which the holder of a lock is taken for dead (6h)
   --break-lock         remove the lock of another sweep, if it is stale
-  --delete-unrooted    delete narinfos even when no path is marked
+  --delete-unrooted    remove narinfos even when no path is marked
 
 An age is a number of days (30d) or a Go duration (36h).
 

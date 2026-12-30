@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -35,16 +37,28 @@ func (d *Dir) Close() error { return d.root.Close() }
 // tempPrefix starts the names, at the top of the directory, of the files not yet written whole.
 const tempPrefix = ".tmp-"
 
-// List implements Storage. It fails on anything but files and directories, a symlink for one: to
-// leave it out would hide objects from the caller. A file's creation time is its modification time: the files of a cache
-// are written once.
+// List implements Storage. It fails on anything but files and directories where it looks, a
+// symlink for one: to leave it out would hide objects from the caller. A file's creation time is its
+// modification time: the files of a cache are written once.
 func (d *Dir) List(ctx context.Context, prefix string) ([]Object, error) {
+	return d.list(ctx, prefix, true)
+}
+
+// ListTop implements Storage. It is as strict as List, about the top of the directory alone.
+func (d *Dir) ListTop(ctx context.Context) ([]Object, error) { return d.list(ctx, "", false) }
+
+// list walks what of the directory may hold the prefix, or only its top unless deep.
+func (d *Dir) list(ctx context.Context, prefix string, deep bool) ([]Object, error) {
 	var objects []Object
 	err := fs.WalkDir(d.root.FS(), ".", func(key string, entry fs.DirEntry, err error) error {
 		if err := errors.Join(err, ctx.Err()); err != nil {
 			return err
 		}
 		if entry.IsDir() {
+			under := key + "/"
+			if key != "." && (!deep || !strings.HasPrefix(under, prefix) && !strings.HasPrefix(prefix, under)) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if !entry.Type().IsRegular() {
@@ -81,13 +95,13 @@ func (d *Dir) Read(ctx context.Context, key string) ([]byte, error) {
 
 // Write implements Storage.
 func (d *Dir) Write(ctx context.Context, key string, data []byte) error {
-	return d.writeThen(ctx, key, data, d.root.Rename)
+	return d.writeThen(ctx, key, bytes.NewReader(data), d.root.Rename)
 }
 
 // Create implements Storage.
 func (d *Dir) Create(ctx context.Context, key string, data []byte) error {
 	// Unlike a rename, a link never replaces a file.
-	return d.writeThen(ctx, key, data, func(temp, key string) error {
+	return d.writeThen(ctx, key, bytes.NewReader(data), func(temp, key string) error {
 		if err := d.root.Link(temp, key); err != nil {
 			return err
 		}
@@ -95,8 +109,21 @@ func (d *Dir) Create(ctx context.Context, key string, data []byte) error {
 	})
 }
 
+// Copy implements Storage. A rename would keep the time of the source.
+func (d *Dir) Copy(ctx context.Context, from, to string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := d.root.Open(from)
+	if err != nil {
+		return err
+	}
+	defer source.Close() //nolint:errcheck // it is only read
+	return d.writeThen(ctx, to, source, d.root.Rename)
+}
+
 // writeThen writes data to a temporary file and has move give it its key.
-func (d *Dir) writeThen(ctx context.Context, key string, data []byte, move func(temp, key string) error) error {
+func (d *Dir) writeThen(ctx context.Context, key string, data io.Reader, move func(temp, key string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -104,13 +131,23 @@ func (d *Dir) writeThen(ctx context.Context, key string, data []byte, move func(
 		return err
 	}
 	temp := tempPrefix + rand.Text()
-	if err := d.root.WriteFile(temp, data, 0o644); err != nil {
+	if err := d.writeFile(temp, data); err != nil {
 		return errors.Join(err, d.root.RemoveAll(temp))
 	}
 	if err := move(temp, key); err != nil {
 		return errors.Join(err, d.root.RemoveAll(temp))
 	}
 	return nil
+}
+
+func (d *Dir) writeFile(name string, data io.Reader) (err error) {
+	file, err := d.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	_, err = io.Copy(file, data)
+	return err
 }
 
 // Delete implements Storage.

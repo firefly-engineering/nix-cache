@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -187,5 +189,109 @@ func TestS3MissingBucketIsNotAMissingObject(t *testing.T) {
 	cfg.Bucket = "absent"
 	if _, err := storage.NewS3(cfg).Read(t.Context(), "locks/sweep"); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Read = %v, want an error that is not fs.ErrNotExist", err)
+	}
+}
+
+func TestListTopLeavesOutWhatIsUnderAPrefix(t *testing.T) {
+	t.Parallel()
+	onEach(t, func(t *testing.T, st storage.Storage, _ func() time.Time) {
+		for _, key := range []string{"nar/a.nar", "trash/x.narinfo", "trash/nar/a.nar", "y.narinfo", "x.narinfo"} {
+			if err := st.Write(t.Context(), key, []byte(key)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		objects, err := st.ListTop(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, o := range objects {
+			keys = append(keys, o.Key)
+		}
+		if want := []string{"x.narinfo", "y.narinfo"}; !slices.Equal(keys, want) {
+			t.Errorf("ListTop = %q, want %q", keys, want)
+		}
+	})
+}
+
+func TestCopyIsANewObject(t *testing.T) {
+	t.Parallel()
+	const from = "roots/o/r/feature/a b+c%2F/c-job" // a ref may hold what a URL escapes
+	const to = "trash/" + from
+	check := func(t *testing.T, st storage.Storage, since time.Time) {
+		t.Helper()
+		for _, key := range []string{from, to} {
+			if got, err := st.Read(t.Context(), key); err != nil || string(got) != "new" {
+				t.Errorf("Read(%q) = %q, %v, want the content of the source", key, got, err)
+			}
+		}
+		objects, err := st.List(t.Context(), to)
+		if err != nil || len(objects) != 1 {
+			t.Fatalf("List = %+v, %v, want the copy", objects, err)
+		}
+		if objects[0].Created.Before(since.Truncate(time.Second)) {
+			t.Errorf("the copy was created %v, want no earlier than %v", objects[0].Created, since)
+		}
+	}
+	t.Run("directory", func(t *testing.T) {
+		t.Parallel()
+		dir, root := openDir(t)
+		if err := errors.Join(dir.Write(t.Context(), to, []byte("old")), dir.Write(t.Context(), from, []byte("new"))); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(root, from), past, past); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if err := dir.Copy(t.Context(), from, to); err != nil {
+			t.Fatal(err)
+		}
+		check(t, dir, now)
+	})
+	t.Run("S3", func(t *testing.T) {
+		t.Parallel()
+		bucket := cachetest.NewBucket(t)
+		st := storage.NewS3(bucket.Config)
+		if err := errors.Join(st.Write(t.Context(), to, []byte("old")), st.Write(t.Context(), from, []byte("new"))); err != nil {
+			t.Fatal(err)
+		}
+		bucket.Advance(time.Hour)
+		if err := st.Copy(t.Context(), from, to); err != nil {
+			t.Fatal(err)
+		}
+		check(t, st, cachetest.Now.Add(time.Hour))
+	})
+}
+
+func TestCopyOfNothingFails(t *testing.T) {
+	t.Parallel()
+	onEach(t, func(t *testing.T, st storage.Storage, _ func() time.Time) {
+		if err := st.Copy(t.Context(), "absent", "trash/absent"); err == nil {
+			t.Error("Copy of an absent object succeeded")
+		}
+		if objects, err := st.List(t.Context(), ""); err != nil || len(objects) != 0 {
+			t.Errorf("List = %+v, %v, want nothing", objects, err)
+		}
+	})
+}
+
+// S3 may answer 200 before it copies, and say in the body that the copy failed.
+func TestS3CopyHeedsAnErrorInA200(t *testing.T) {
+	t.Parallel()
+	st := storage.NewS3(cachetest.NewBucket(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				fmt.Fprint(w, "<Error><Code>AccessDenied</Code></Error>") //nolint:errcheck // a test server's answer
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}).Config)
+	if err := st.Write(t.Context(), "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Copy(t.Context(), "a", "trash/a"); err == nil {
+		t.Error("Copy succeeded, and copied nothing")
 	}
 }

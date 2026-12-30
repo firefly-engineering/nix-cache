@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -62,8 +63,18 @@ func NewS3(cfg S3Config) *S3 {
 
 // List implements Storage. An object's creation time is its last modification, to the second.
 func (b *S3) List(ctx context.Context, prefix string) ([]Object, error) {
+	return b.list(ctx, &s3.ListObjectsV2Input{Prefix: &prefix})
+}
+
+// ListTop implements Storage.
+func (b *S3) ListTop(ctx context.Context) ([]Object, error) {
+	return b.list(ctx, &s3.ListObjectsV2Input{Delimiter: aws.String("/")})
+}
+
+func (b *S3) list(ctx context.Context, in *s3.ListObjectsV2Input) ([]Object, error) {
+	in.Bucket = b.bucket
 	var objects []Object
-	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: b.bucket, Prefix: &prefix})
+	pages := s3.NewListObjectsV2Paginator(b.client, in)
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
@@ -109,6 +120,20 @@ func (b *S3) Create(ctx context.Context, key string, data []byte) error {
 	if api, ok := errors.AsType[smithy.APIError](err); ok && api.ErrorCode() == "PreconditionFailed" {
 		return fmt.Errorf("%w: %w", fs.ErrExist, err)
 	}
+	return err
+}
+
+// copySourceForm turns what url.QueryEscape returns into the form every service reads the same: a space is
+// %20 and not a plus, and a slash is itself.
+var copySourceForm = strings.NewReplacer("+", "%20", "%2F", "/")
+
+// Copy implements Storage, by one request that copies inside the bucket. S3 refuses that for an object
+// over 5 GiB, which only a multipart copy takes: Copy then fails, and nothing is copied.
+func (b *S3) Copy(ctx context.Context, from, to string) error {
+	_, err := b.client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: b.bucket, Key: &to,
+		CopySource: aws.String(copySourceForm.Replace(url.QueryEscape(*b.bucket + "/" + from))),
+	})
 	return err
 }
 

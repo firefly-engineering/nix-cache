@@ -43,3 +43,30 @@ Priority: 41
 ```
 
 `Priority: 41` puts the cache after `cache.nixos.org` (40): a path both have comes from there.
+
+## Undo a sweep
+
+A sweep moves what it removes from `<key>` to `trash/<key>`, and lists the keys in its report. One
+that failed or was killed may have moved an object it does not list: `trash/` itself has them all. The
+bucket's lifecycle rule deletes an object there 7 days after the sweep; until then, copy it back.
+
+While no sweep runs, with the sweep token in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, for
+each key:
+
+```sh
+key='nar/<file hash>.nar.xz' # as in the report, without trash/
+aws s3api copy-object --region auto \
+  --endpoint-url https://2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com \
+  --bucket nix-cache --copy-source "nix-cache/trash/$key" --key "$key"
+```
+
+- Copy the NARs first, then the narinfos: a narinfo with no NAR makes a client's build fail.
+- A path needs the narinfo and the NAR of its whole closure.
+- The copies are new objects, so a sweep leaves them alone for the grace period (7 days). After that
+  they go again, unless a kept root reaches them: push the paths again, or fix what lost their root.
+- Do not copy back a roots file unless you mean its roots to be the current ones of its ref and job:
+  being new, it counts as their newest. The one that was the newest until then goes at the next sweep
+  if it is older than the retention (30 days), and so do the paths that only it reaches.
+
+In a cache on disk, where nothing empties `trash/` but a person, the same is
+`cp trash/<key> <key>`, without `-p`: the copy's time must be now.
