@@ -58,8 +58,10 @@ Out, for now:
 A lock's first line says who holds it, for a person to read. Its second is random, and tells the
 lock from any other: a holder removes only its own.
 
-A roots file's time is its object's creation time. Nothing else in the bucket is state: a sweep
-reads only what this table lists.
+A roots file's time is its object's creation time. In `<commit>-<job>`, `<commit>` ends at the
+first `-` and everything after it is `<job>` (dashes included). `<job>` must be distinct for each
+push of a commit, matrix legs included. Nothing else in the bucket is state: a sweep reads only
+what this table lists.
 
 ## 5. Push
 
@@ -85,8 +87,8 @@ A push whose job is killed leaves its lock. A lock older than the longest allowe
    both run.
 2. Wait until no fresh `locks/push/*` remains, up to a limit (`--wait`, 1 hour); give up and remove
    the lock if pushes never drain.
-3. Choose the kept roots: for each `<owner>/<repo>/<ref>`, the newest roots file, plus every roots
-   file younger than the retention.
+3. Choose the kept roots: for each `<owner>/<repo>/<ref>` and `<job>`, the newest roots file,
+   plus every roots file younger than the retention.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
 5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR

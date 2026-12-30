@@ -16,7 +16,7 @@ import (
 
 // Options are the parameters of a sweep.
 type Options struct {
-	// Retention is how long a roots file keeps its roots when a newer one exists for its ref.
+	// Retention is how long a roots file keeps its roots when a newer one exists for its ref and job.
 	Retention time.Duration
 	// Grace is the age under which no object is deleted, whatever reaches it.
 	Grace time.Duration
@@ -75,7 +75,10 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 	}
 	c := classify(objects)
 
-	kept := keptRootsFiles(c.roots, now, opts.Retention)
+	kept, err := keptRootsFiles(c.roots, now, opts.Retention)
+	if err != nil {
+		return Report{}, err
+	}
 	infos, err := readNarinfos(ctx, st, c.narinfos)
 	if err != nil {
 		return Report{}, err
@@ -147,24 +150,43 @@ func classify(objects []storage.Object) contents {
 	return c
 }
 
-// keptRootsFiles returns the keys of the newest roots file of each ref and of every one younger
-// than the retention. Files created at the same time are all the newest: a bucket's times are only
-// so precise.
-func keptRootsFiles(files []storage.Object, now time.Time, retention time.Duration) map[string]bool {
-	newest := map[string]time.Time{}
-	for _, f := range files {
-		// A ref may hold slashes; only the last part of the key is not of the ref.
-		if ref := path.Dir(f.Key); f.Created.After(newest[ref]) {
-			newest[ref] = f.Created
+// refJob is the (ref, job) pair a roots file belongs to: dir is the key's directory
+// (roots/<owner>/<repo>/<ref>) and job is everything after the first '-' of its base name.
+type refJob struct {
+	dir, job string
+}
+
+func parseRefJob(key string) (refJob, error) {
+	commit, job, ok := strings.Cut(path.Base(key), "-")
+	if !ok || commit == "" || job == "" {
+		return refJob{}, fmt.Errorf("roots file %s is not <commit>-<job>", key)
+	}
+	return refJob{dir: path.Dir(key), job: job}, nil
+}
+
+// keptRootsFiles returns the keys of the newest roots file of each (ref, job) and of every one
+// younger than the retention. Files of one (ref, job) created at the same time are all the newest:
+// a bucket's times are only so precise.
+func keptRootsFiles(files []storage.Object, now time.Time, retention time.Duration) (map[string]bool, error) {
+	keys := make([]refJob, len(files))
+	newest := map[refJob]time.Time{}
+	for i, f := range files {
+		rj, err := parseRefJob(f.Key)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = rj
+		if f.Created.After(newest[rj]) {
+			newest[rj] = f.Created
 		}
 	}
 	kept := map[string]bool{}
-	for _, f := range files {
-		if now.Sub(f.Created) < retention || f.Created.Equal(newest[path.Dir(f.Key)]) {
+	for i, f := range files {
+		if now.Sub(f.Created) < retention || f.Created.Equal(newest[keys[i]]) {
 			kept[f.Key] = true
 		}
 	}
-	return kept
+	return kept, nil
 }
 
 func readNarinfos(ctx context.Context, st storage.Storage, objects []storage.Object) (map[string]narinfo.Info, error) {

@@ -190,17 +190,17 @@ func TestKeptRootsFiles(t *testing.T) {
 	c := cachetest.New(t)
 	paths := map[string]string{}
 	for key, age := range map[string]time.Duration{
-		"o/r/main/1-job":       retention + 2*day,
-		"o/r/main/2-job":       retention, // no longer younger than the retention
-		"o/r/main/3-job":       retention - time.Second,
-		"o/r/main/4-job":       day,
-		"o/r/idle/1-job":       20 * old,
-		"o/r/idle/2-job":       10 * old, // the newest of its ref
-		"o/r/feature/x/1-job":  10 * old, // a ref with a slash in it
-		"o/other/main/1-job":   10 * old,
-		"other/r/main/1-job":   10 * old,
-		"o/r/tied/1-job-linux": 10 * old, // no telling which is the newest
-		"o/r/tied/1-job-arm":   10 * old,
+		"o/r/main/1-job":      retention + 2*day,
+		"o/r/main/2-job":      retention, // no longer younger than the retention
+		"o/r/main/3-job":      retention - time.Second,
+		"o/r/main/4-job":      day,
+		"o/r/idle/1-job":      20 * old,
+		"o/r/idle/2-job":      10 * old, // the newest of its ref and job
+		"o/r/feature/x/1-job": 10 * old, // a ref with a slash in it
+		"o/other/main/1-job":  10 * old,
+		"other/r/main/1-job":  10 * old,
+		"o/r/tied/1-job":      10 * old, // no telling which is the newest of this (ref, job)
+		"o/r/tied/2-job":      10 * old,
 	} {
 		p := c.Add(strings.ReplaceAll(key, "/", "-"), key)
 		c.Age(old, p)
@@ -221,6 +221,42 @@ func TestKeptRootsFiles(t *testing.T) {
 	if report.RootsFiles != 8 || report.Roots != 8 {
 		t.Errorf("kept %d roots files and %d roots, want 8 and 8", report.RootsFiles, report.Roots)
 	}
+}
+
+func TestKeptRootsFilesByJob(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	depX86 := c.Add("dep-x86", "dep-x86")
+	idleX86 := c.Add("idle-x86", "idle-x86", depX86)
+	depArm := c.Add("dep-arm", "dep-arm")
+	idleArm := c.Add("idle-arm", "idle-arm", depArm)
+	oldX86 := c.Add("old-x86", "old-x86")
+	newX86 := c.Add("new-x86", "new-x86")
+	arm := c.Add("arm", "arm")
+	c.Age(old, depX86, idleX86, depArm, idleArm, oldX86, newX86, arm)
+
+	// Two jobs of one commit on an idle ref, created at different times past the retention.
+	c.Roots("o/r/idle/abc-build-x86_64-linux", 10*old, idleX86)
+	c.Roots("o/r/idle/abc-build-aarch64-linux", 10*old-time.Hour, idleArm)
+
+	// On main, build-x86_64-linux pushed a newer commit; build-aarch64-linux did not.
+	// Dashes in the job name stay part of one job, separated from the commit at the first '-'.
+	c.Roots("o/r/main/1-build-x86_64-linux", 20*old, oldX86)
+	c.Roots("o/r/main/2-build-x86_64-linux", 10*old, newX86)
+	c.Roots("o/r/main/1-build-aarch64-linux", 20*old, arm)
+
+	want := []string{c.Narinfo(oldX86), c.NAR(oldX86), "roots/o/r/main/1-build-x86_64-linux"}
+	report := run(t, c)
+	if got := deletedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("deleted %q, want %q", got, want)
+	}
+	if report.RootsFiles != 4 || report.Roots != 4 || report.Marked != 6 || len(report.Missing) != 0 {
+		t.Errorf("report = %+v, want 4 roots files, 4 roots, 6 marked, none missing", report)
+	}
+	c.CheckFetches(idleX86)
+	c.CheckFetches(idleArm)
+	c.CheckFetches(newX86)
+	c.CheckFetches(arm)
 }
 
 func TestRootsFileYoungerThanTheGraceStays(t *testing.T) {
@@ -279,6 +315,18 @@ func TestUnreadableStateDeletesNothing(t *testing.T) {
 		},
 		"a roots file with no store path": func(c *cachetest.Cache, _ *storage.Dir) error {
 			c.Roots("o/r/main/1-job", day, "result")
+			return nil
+		},
+		"a roots file key with no dash": func(c *cachetest.Cache, _ *storage.Dir) error {
+			c.Roots("o/r/main/abc", day)
+			return nil
+		},
+		"a roots file key with an empty job": func(c *cachetest.Cache, _ *storage.Dir) error {
+			c.Roots("o/r/main/abc-", day)
+			return nil
+		},
+		"a roots file key with an empty commit": func(c *cachetest.Cache, _ *storage.Dir) error {
+			c.Roots("o/r/main/-job", day)
 			return nil
 		},
 	} {

@@ -29,7 +29,7 @@ A Nix binary cache on a plain bucket: see docs/spec.md.
 
 sweep:
   --dry-run            delete nothing, take no lock, report what a sweep would delete
-  --retention <age>    how long a roots file is kept once its ref has a newer one (30d)
+  --retention <age>    how long a roots file is kept once its ref and job have a newer one (30d)
   --grace <age>        the age under which nothing is deleted (7d)
   --wait <age>         how long to wait for the running pushes to end (1h)
   --stale <age>        the age past which the holder of a lock is taken for dead (6h)
