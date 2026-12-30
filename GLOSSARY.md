@@ -9,7 +9,7 @@ _Avoid_: upload, publish.
 
 **Roots file**: the list of roots of one push, kept in the cache.
 
-**Sweep**: one run of the garbage collection: it deletes what no kept root reaches.
+**Sweep**: one run of the garbage collection: it removes what no kept root reaches.
 _Avoid_: GC run, cleanup.
 
 **Kept root**: a root a sweep starts from: one of the newest roots file of its ref and job, of the
@@ -19,7 +19,10 @@ the cache), or of a roots file younger than the retention.
 **Retention**: how long a roots file keeps its roots once it is no longer the newest, or the newest
 complete one, of its ref and job.
 
-**Grace period**: the age under which a sweep deletes no object, whatever reaches it.
+**Grace period**: the age under which a sweep removes no object, whatever reaches it.
+
+**Trash**: where a sweep puts what it removes, under `trash/` in the cache. The bucket deletes an
+object there 7 days later; until then it can be copied back.
 
 **Lock**: an object in the cache that makes pushes and a sweep exclude each other.
 

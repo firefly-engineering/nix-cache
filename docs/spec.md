@@ -29,7 +29,7 @@ Status: proposal. Section 9 lists what is still to decide; nothing is provisione
 
 In:
 
-1. The bucket's layout and settings (public reads, soft delete).
+1. The bucket's layout and settings (public reads, a lifecycle rule that empties `trash/`).
 2. A signing key, and the `substituters` and `trusted-public-keys` lines consumers add.
 3. `push`: a composite GitHub action that copies closures, writes a roots file and respects the lock.
 4. `sweep`: a command and a scheduled workflow that delete what no kept root reaches.
@@ -54,6 +54,7 @@ Out, for now:
 | `roots/<owner>/<repo>/<ref>/<commit>-<job>` | `push` | one store path per line |
 | `locks/push/<run id>` | `push` | who holds it; exists while that push runs |
 | `locks/sweep` | `sweep` | who holds it; exists while a sweep runs |
+| `trash/<key>` | `sweep` | the object a sweep removed from `<key>`; the bucket deletes it 7 days later |
 
 A lock's first line says who holds it, for a person to read. Its second is random, and tells the
 lock from any other: a holder removes only its own.
@@ -62,7 +63,7 @@ A roots file's time is its object's creation time. In `<commit>-<job>`, `<commit
 first `-` and everything after it is `<job>` (dashes included). `<commit>` also tells run attempts
 of the same commit apart, so a re-run does not replace an earlier roots file. `<job>` must be
 distinct for each push of a commit, matrix legs included. Nothing else in the bucket is state: a
-sweep reads only what this table lists.
+sweep reads only what this table lists, and not `trash/`.
 
 ## 5. Push
 
@@ -111,14 +112,21 @@ bucket, but not sign a path.
    ref and job with the same creation time are treated alike.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
-5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR
+5. Remove, among objects older than the grace period: every narinfo not marked, then every NAR
    that no remaining narinfo names, then every roots file not kept. If no path was marked and at
-   least one narinfo would be deleted, refuse and delete nothing unless `--delete-unrooted` is
-   given.
+   least one narinfo would be removed, refuse and remove nothing unless `--delete-unrooted` is
+   given. To remove an object is to copy it to `trash/<key>` and then delete it: an object whose
+   copy fails stays where it is.
 6. Remove `locks/sweep`: on a failure and on a signal too, whatever the step.
 
-`--dry-run` does steps 3 to 5 without deleting and prints the paths and bytes it would free,
+`--dry-run` does steps 3 to 5 without removing and prints the paths and bytes it would free,
 warning if a real sweep would refuse. It takes no lock.
+
+The bucket's host keeps no deleted object and no earlier version of one (Cloudflare R2 has neither
+soft delete nor versioning), so the sweep keeps them itself. A lifecycle rule of the bucket deletes
+an object under `trash/` 7 days after it got there; the copy is a new object, so the days count
+from the sweep. The sweep never reads `trash/`. Until the rule acts, a person undoes a sweep by
+copying `trash/<key>` back to `<key>`. The bytes are freed, and stop being billed, only then.
 
 Defaults: retention 30 days, grace 7 days. Both are arguments.
 
@@ -129,7 +137,7 @@ What can still go wrong, and what covers it:
 | A sweep deletes what a concurrent push skipped as present | the two locks |
 | A sweep runs against a bucket whose roots are missing or empty | it refuses to delete narinfos when no path is marked, unless `--delete-unrooted` is given |
 | A failed push leaves a roots file whose roots are missing from the cache | each run attempt writes its own roots key, and the sweep also keeps the newest complete roots file of the ref and job |
-| A wrong sweep | the bucket's soft delete keeps deleted objects for the grace period |
+| A wrong sweep | removed objects stay under `trash/` for 7 days, and are copied back by hand |
 | A client remembers a deleted path (Nix caches a narinfo lookup for up to 30 days) and fails to fetch it | it builds locally with `fallback = true`; retention keeps this to paths nobody has built for a month |
 
 ## 7. Tests
@@ -168,7 +176,9 @@ GitHub Actions workflow, free for a public repository.
 
 ## 10. Not verified
 
-- A real `nix copy` to R2 or to GCS.
+- A real `nix copy` to R2 of a closure of more than one path (one path: done, at every commit).
+- A copy inside the bucket with the push or the sweep token, and that the lifecycle rule empties
+  `trash/`.
 - The closures of `turnkey`, and of `toolbox`'s dev shells and integration checks.
 - How much of the 18 GB one `flake.lock` bump rebuilds, which sets how fast the bucket grows
   between sweeps.
