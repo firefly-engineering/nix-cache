@@ -17,10 +17,10 @@ import (
 	"github.com/firefly-engineering/nix-cache/internal/storage"
 )
 
-// doomed is a roots file any sweep of cacheToSweep deletes.
+// doomed is a roots file any sweep of cacheToSweep removes.
 const doomed = "roots/o/r/main/1-job"
 
-// cacheToSweep returns a cache with something to delete.
+// cacheToSweep returns a cache with something to remove.
 func cacheToSweep(t *testing.T) *cachetest.Cache {
 	t.Helper()
 	c := cachetest.New(t)
@@ -142,7 +142,7 @@ func TestTwoSweepsStartedTogether(t *testing.T) {
 		}
 	})
 	if c.Has("locks/sweep") || c.Has(doomed) {
-		t.Error("the sweep that ran left its lock, or deleted nothing")
+		t.Error("the sweep that ran left its lock, or removed nothing")
 	}
 }
 
@@ -189,7 +189,7 @@ func TestSignalledSweepLeavesNoLock(t *testing.T) {
 				t.Error("the sweep left its lock")
 			}
 			if !c.Has(doomed) || !c.Has("locks/push/7") {
-				t.Error("the sweep deleted something")
+				t.Error("the sweep removed something")
 			}
 		})
 	}
@@ -245,7 +245,8 @@ func TestSweepOfABucket(t *testing.T) {
 	if status, errw := sweep(); status != 0 {
 		t.Errorf("status %d, stderr %q", status, errw)
 	}
-	check("roots/o/r/main/2-job")
+	// The stale lock is deleted for good: a lock is nothing to put back.
+	check("roots/o/r/main/2-job", "trash/"+doomed)
 }
 
 func TestParseCache(t *testing.T) {

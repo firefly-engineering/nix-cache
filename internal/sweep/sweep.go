@@ -1,4 +1,4 @@
-// Package sweep collects the garbage of a cache: it deletes what no kept root reaches
+// Package sweep collects the garbage of a cache: it moves to the trash what no kept root reaches
 // (docs/spec.md, section 6).
 package sweep
 
@@ -20,15 +20,15 @@ type Options struct {
 	// Retention is how long a roots file keeps its roots once it is no longer the newest, or the
 	// newest complete one, of its ref and job.
 	Retention time.Duration
-	// Grace is the age under which no object is deleted, whatever reaches it.
+	// Grace is the age under which no object is removed, whatever reaches it.
 	Grace time.Duration
-	// DryRun deletes nothing and reports what a real run would.
+	// DryRun removes nothing and reports what a real run would.
 	DryRun bool
-	// DeleteUnrooted lets a sweep delete narinfos even when no path is marked.
+	// DeleteUnrooted lets a sweep remove narinfos even when no path is marked.
 	DeleteUnrooted bool
 }
 
-// ErrUnrooted is returned when no path is marked and a sweep would delete at least one narinfo,
+// ErrUnrooted is returned when no path is marked and a sweep would remove at least one narinfo,
 // unless Options.DeleteUnrooted is set.
 var ErrUnrooted = errors.New("no path is marked")
 
@@ -38,8 +38,8 @@ type Report struct {
 	RootsFiles, Roots int
 	// Marked is the number of paths of the cache the kept roots reach.
 	Marked int
-	// Deleted are the objects deleted, in order.
-	Deleted []Deleted
+	// Removed are the objects moved to the trash, in order.
+	Removed []Removed
 	// Missing are the paths a kept root or a marked path names that the cache does not have.
 	Missing []Missing
 	// WouldRefuse is true on a dry run that a real sweep with the same options would refuse
@@ -47,8 +47,9 @@ type Report struct {
 	WouldRefuse bool
 }
 
-// Deleted is one deleted object.
-type Deleted struct {
+// Removed is one removed object.
+type Removed struct {
+	// Key is where the object was: a real sweep moved it to TrashPrefix+Key.
 	Key  string
 	Size int64
 	// StorePath is the path a narinfo described; it is empty for any other object.
@@ -62,31 +63,37 @@ type Missing struct {
 	Referrer string
 }
 
-// Bytes is the size of all that was deleted.
+// Bytes is the size of all that was removed.
 func (r Report) Bytes() int64 {
 	var sum int64
-	for _, d := range r.Deleted {
-		sum += d.Size
+	for _, o := range r.Removed {
+		sum += o.Size
 	}
 	return sum
 }
 
-// Sweep deletes, among the objects older than the grace period, the narinfos no kept root reaches,
+// TrashPrefix starts the key of every object a sweep removed; its own key follows. A sweep never looks
+// there: emptying it is for the bucket's lifecycle rule, or in a directory for a person.
+const TrashPrefix = "trash/"
+
+// Sweep removes, among the objects older than the grace period, the narinfos no kept root reaches,
 // then the NARs no remaining narinfo names, then the roots files not kept. It decides everything
-// before it deletes anything, and an object it cannot make sense of stops it there. When no path is
-// marked and at least one narinfo would be deleted, a real sweep refuses with ErrUnrooted and
-// deletes nothing, unless Options.DeleteUnrooted is set. When a deletion fails it stops, and the
-// report holds what was deleted until then.
+// before it removes anything, and an object it cannot make sense of stops it there. When no path is
+// marked and at least one narinfo would be removed, a real sweep refuses with ErrUnrooted and
+// removes nothing, unless Options.DeleteUnrooted is set.
+//
+// To remove an object is to copy it under TrashPrefix, then delete it. When the copy fails the object
+// stays. When either fails the sweep stops: to go on could take the NAR of a narinfo that stayed. The
+// report holds what was removed until then.
 //
 // It takes no lock: a caller that shares the cache with pushes holds one around it.
 func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts Options) (Report, error) {
 	// Read before the listing, so that an object is never taken for older than it is.
 	now := clock()
-	objects, err := st.List(ctx, "")
+	c, err := list(ctx, st)
 	if err != nil {
 		return Report{}, fmt.Errorf("list the cache: %w", err)
 	}
-	c := classify(objects)
 
 	infos, err := readNarinfos(ctx, st, c.narinfos)
 	if err != nil {
@@ -105,7 +112,7 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 	report := Report{RootsFiles: len(kept), Roots: len(roots), Marked: len(marked), Missing: missing}
 
 	expired := func(o storage.Object) bool { return now.Sub(o.Created) > opts.Grace }
-	var doomed []Deleted
+	var doomed []Removed
 	doomedNarinfos := 0
 	named := map[string]bool{} // the NARs the remaining narinfos name
 	for _, o := range c.narinfos {
@@ -115,22 +122,22 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 			continue
 		}
 		doomedNarinfos++
-		doomed = append(doomed, Deleted{Key: o.Key, Size: o.Size, StorePath: info.StorePath})
+		doomed = append(doomed, Removed{Key: o.Key, Size: o.Size, StorePath: info.StorePath})
 	}
 	for _, o := range c.nars {
 		if !named[o.Key] && expired(o) {
-			doomed = append(doomed, Deleted{Key: o.Key, Size: o.Size})
+			doomed = append(doomed, Removed{Key: o.Key, Size: o.Size})
 		}
 	}
 	for _, o := range c.roots {
 		if !kept[o.Key] && expired(o) {
-			doomed = append(doomed, Deleted{Key: o.Key, Size: o.Size})
+			doomed = append(doomed, Removed{Key: o.Key, Size: o.Size})
 		}
 	}
 
 	refuse := len(marked) == 0 && doomedNarinfos > 0 && !opts.DeleteUnrooted
 	if opts.DryRun {
-		report.Deleted = doomed
+		report.Removed = doomed
 		report.WouldRefuse = refuse
 		return report, nil
 	}
@@ -139,37 +146,42 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 		if doomedNarinfos == 1 {
 			noun = "narinfo"
 		}
-		return report, fmt.Errorf("%w: refusing to delete %d %s", ErrUnrooted, doomedNarinfos, noun)
+		return report, fmt.Errorf("%w: refusing to remove %d %s", ErrUnrooted, doomedNarinfos, noun)
 	}
 	for _, d := range doomed {
+		if err := st.Copy(ctx, d.Key, TrashPrefix+d.Key); err != nil {
+			return report, fmt.Errorf("copy %s to %s: %w", d.Key, TrashPrefix, err)
+		}
 		if err := st.Delete(ctx, d.Key); err != nil {
 			return report, fmt.Errorf("delete %s: %w", d.Key, err)
 		}
-		report.Deleted = append(report.Deleted, d)
+		report.Removed = append(report.Removed, d)
 	}
 	return report, nil
 }
 
 const narPrefix = "nar/"
 
-// contents are the objects of a cache a sweep may delete, by kind. It leaves any other alone.
+// contents are the objects of a cache a sweep may remove, by kind. It leaves any other alone.
 type contents struct {
 	narinfos, nars, roots []storage.Object
 }
 
-func classify(objects []storage.Object) contents {
-	var c contents
-	for _, o := range objects {
-		switch {
-		case strings.HasPrefix(o.Key, narPrefix):
-			c.nars = append(c.nars, o)
-		case strings.HasPrefix(o.Key, storage.RootsPrefix):
-			c.roots = append(c.roots, o)
-		case strings.HasSuffix(o.Key, narinfo.Suffix) && !strings.Contains(o.Key, "/"):
+func list(ctx context.Context, st storage.Storage) (c contents, err error) {
+	top, err := st.ListTop(ctx)
+	if err != nil {
+		return c, err
+	}
+	for _, o := range top {
+		if strings.HasSuffix(o.Key, narinfo.Suffix) {
 			c.narinfos = append(c.narinfos, o)
 		}
 	}
-	return c
+	if c.nars, err = st.List(ctx, narPrefix); err != nil {
+		return c, err
+	}
+	c.roots, err = st.List(ctx, storage.RootsPrefix)
+	return c, err
 }
 
 // refJob is the (ref, job) pair a roots file belongs to: dir is the key's directory

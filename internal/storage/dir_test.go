@@ -54,7 +54,7 @@ func TestDirHeedsItsContext(t *testing.T) {
 	_, list := dir.List(ctx, "")
 	for name, err := range map[string]error{
 		"Read": read, "List": list, "Write": dir.Write(ctx, "a", nil),
-		"Create": dir.Create(ctx, "b", nil), "Delete": dir.Delete(ctx, "a"),
+		"Create": dir.Create(ctx, "b", nil), "Delete": dir.Delete(ctx, "a"), "Copy": dir.Copy(ctx, "a", "b"),
 	} {
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("%s = %v, want context.Canceled", name, err)

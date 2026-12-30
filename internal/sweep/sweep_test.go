@@ -3,7 +3,10 @@ package sweep_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -68,6 +71,7 @@ func runOpts(t *testing.T, c *cachetest.Cache, opts sweep.Options) sweep.Report 
 	}
 
 	opts.DryRun = false
+	start := time.Now().Truncate(time.Second)
 	report, err := sweep.Sweep(t.Context(), dir, clock, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -76,22 +80,38 @@ func runOpts(t *testing.T, c *cachetest.Cache, opts sweep.Options) sweep.Report 
 		t.Errorf("the dry run reported %+v, the real one %+v", dry, report)
 	}
 
-	// The report's deletions are exactly what is gone.
+	// What the report says is removed is exactly what is gone, and is in the trash.
 	var bytes int64
-	for key := range c.Snapshot() {
+	after = c.Snapshot()
+	for key := range after {
 		delete(before, key)
 	}
-	for _, d := range report.Deleted {
+	trash := map[string]time.Time{}
+	objects, err := dir.List(t.Context(), "trash/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range objects {
+		trash[o.Key] = o.Created
+	}
+	for _, d := range report.Removed {
 		content, gone := before[d.Key]
 		if !gone {
-			t.Errorf("%s is reported deleted and is not", d.Key)
+			t.Errorf("%s is reported removed and is not", d.Key)
 		}
 		_, data, _ := strings.Cut(content, "\n")
+		created, found := trash["trash/"+d.Key]
+		if _, trashed, _ := strings.Cut(after["trash/"+d.Key], "\n"); !found || trashed != data {
+			t.Errorf("trash/%s holds %q, want %q", d.Key, trashed, data)
+		}
+		if created.Before(start) {
+			t.Errorf("trash/%s was created %v, before the sweep", d.Key, created)
+		}
 		bytes += int64(len(data))
 		delete(before, d.Key)
 	}
 	for key := range before {
-		t.Errorf("%s is deleted and not reported", key)
+		t.Errorf("%s is removed and not reported", key)
 	}
 	if report.Bytes() != bytes {
 		t.Errorf("Bytes = %d, want %d", report.Bytes(), bytes)
@@ -99,9 +119,9 @@ func runOpts(t *testing.T, c *cachetest.Cache, opts sweep.Options) sweep.Report 
 	return report
 }
 
-func deletedKeys(r sweep.Report) []string {
+func removedKeys(r sweep.Report) []string {
 	var keys []string
-	for _, d := range r.Deleted {
+	for _, d := range r.Removed {
 		keys = append(keys, d.Key)
 	}
 	return keys
@@ -125,13 +145,13 @@ func TestUnreachableGoesAndSharedDependencyStays(t *testing.T) {
 	want = append(append(want, nars...), "roots/o/r/main/1-job")
 
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	if report.RootsFiles != 1 || report.Roots != 1 || report.Marked != 2 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 1 roots file, 1 root, 2 marked, none missing", report)
 	}
-	for _, d := range report.Deleted {
+	for _, d := range report.Removed {
 		if d.Key == c.Narinfo(dead) && d.StorePath != dead {
 			t.Errorf("StorePath = %q, want %q", d.StorePath, dead)
 		}
@@ -153,8 +173,8 @@ func TestYoungObjectsStay(t *testing.T) {
 	c.Age(grace+time.Second, past)
 
 	want := []string{c.Narinfo(past), c.NAR(past)}
-	if got := deletedKeys(runUnrooted(t, c)); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(runUnrooted(t, c)); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 }
 
@@ -168,8 +188,8 @@ func TestOldNARStaysWhileAYoungNarinfoNamesIt(t *testing.T) {
 		t.Fatal("the two paths do not share a NAR")
 	}
 
-	if got, want := deletedKeys(runUnrooted(t, c)), []string{c.Narinfo(first)}; !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got, want := removedKeys(runUnrooted(t, c)), []string{c.Narinfo(first)}; !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 }
 
@@ -185,15 +205,15 @@ func TestSharedNARStaysWhileOneNarinfoRemains(t *testing.T) {
 		t.Fatal("the two paths do not share a NAR")
 	}
 
-	if got, want := deletedKeys(run(t, c)), []string{c.Narinfo(dead)}; !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got, want := removedKeys(run(t, c)), []string{c.Narinfo(dead)}; !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	c.CheckFetches(kept)
 
 	// With the last narinfo that names it, the NAR goes too.
 	c.Remove("roots/o/r/main/1-job")
-	if got, want := deletedKeys(runUnrooted(t, c)), []string{c.Narinfo(kept), nar}; !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got, want := removedKeys(runUnrooted(t, c)), []string{c.Narinfo(kept), nar}; !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 }
 
@@ -259,8 +279,8 @@ func TestKeptRootsFilesByJob(t *testing.T) {
 
 	want := []string{c.Narinfo(oldX86), c.NAR(oldX86), "roots/o/r/main/1-build-x86_64-linux"}
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	if report.RootsFiles != 4 || report.Roots != 4 || report.Marked != 6 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 4 roots files, 4 roots, 6 marked, none missing", report)
@@ -287,8 +307,8 @@ func TestFailedPushDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
 
 	want := []string{c.Narinfo(older), c.NAR(older), "roots/o/r/main/1.1.1-job"}
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/3.3.1-job"}}
 	if !reflect.DeepEqual(report.Missing, wantMissing) {
@@ -312,8 +332,8 @@ func TestEmptyRootsFileDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
 	c.Roots("o/r/main/2-job", 5*old)
 
 	report := run(t, c)
-	if len(report.Deleted) != 0 {
-		t.Errorf("deleted %q, want none", deletedKeys(report))
+	if len(report.Removed) != 0 {
+		t.Errorf("removed %q, want none", removedKeys(report))
 	}
 	if report.RootsFiles != 2 || report.Roots != 1 || report.Marked != 2 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 2 roots files, 1 root, 2 marked, none missing", report)
@@ -321,7 +341,7 @@ func TestEmptyRootsFileDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
 	c.CheckFetches(good)
 }
 
-func TestLaterCompleteRootsFileAllowsOlderFilesToBeDeleted(t *testing.T) {
+func TestLaterCompleteRootsFileAllowsOlderFilesToBeRemoved(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)
 	older := c.Add("older", "older")
@@ -335,8 +355,8 @@ func TestLaterCompleteRootsFileAllowsOlderFilesToBeDeleted(t *testing.T) {
 
 	want := []string{c.Narinfo(older), c.NAR(older), "roots/o/r/main/1-job", "roots/o/r/main/2-job"}
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	if report.RootsFiles != 1 || report.Roots != 1 || report.Marked != 1 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 1 roots file, 1 root, 1 marked, none missing", report)
@@ -358,8 +378,8 @@ func TestNoCompleteRootsFileKeepsNewest(t *testing.T) {
 
 	want := []string{c.Narinfo(copied1), c.NAR(copied1), "roots/o/r/main/1-job"}
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	wantMissing := []sweep.Missing{{Path: miss2, Referrer: "roots/o/r/main/2-job"}}
 	if !reflect.DeepEqual(report.Missing, wantMissing) {
@@ -386,8 +406,8 @@ func TestTiedCompleteRootsFilesAllStay(t *testing.T) {
 
 	want := []string{"roots/o/r/main/3-job"}
 	report := run(t, c)
-	if got := deletedKeys(report); !slices.Equal(got, want) {
-		t.Errorf("deleted %q, want %q", got, want)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
 	}
 	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/4-job"}}
 	if !reflect.DeepEqual(report.Missing, wantMissing) {
@@ -409,8 +429,8 @@ func TestRootsFileYoungerThanTheGraceStays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.RootsFiles != 1 || len(report.Deleted) != 0 || !c.Has("roots/o/r/main/1-job") {
-		t.Errorf("report = %+v, want one roots file kept and none deleted", report)
+	if report.RootsFiles != 1 || len(report.Removed) != 0 || !c.Has("roots/o/r/main/1-job") {
+		t.Errorf("report = %+v, want one roots file kept and none removed", report)
 	}
 }
 
@@ -442,7 +462,7 @@ func TestMissingReferenceIsReported(t *testing.T) {
 	}
 }
 
-func TestUnreadableStateDeletesNothing(t *testing.T) {
+func TestUnreadableStateRemovesNothing(t *testing.T) {
 	t.Parallel()
 	for name, write := range map[string]func(c *cachetest.Cache, dir *storage.Dir) error{
 		"a narinfo cut short": func(c *cachetest.Cache, dir *storage.Dir) error {
@@ -490,40 +510,169 @@ func TestUnreadableStateDeletesNothing(t *testing.T) {
 	}
 }
 
-// failing is a storage that refuses to delete one key.
+// failing is a storage that refuses to copy one key, and to delete another.
 type failing struct {
 	storage.Storage
-	key string
+	copyOf, deleteOf string
 }
 
 var errRefused = errors.New("refused")
 
+func (f failing) Copy(ctx context.Context, from, to string) error {
+	if from == f.copyOf {
+		return errRefused
+	}
+	return f.Storage.Copy(ctx, from, to)
+}
+
 func (f failing) Delete(ctx context.Context, key string) error {
-	if key == f.key {
+	if key == f.deleteOf {
 		return errRefused
 	}
 	return f.Storage.Delete(ctx, key)
 }
 
-func TestFailedDeleteStopsAndReportsWhatWasDone(t *testing.T) {
+func TestFailedRemovalStopsAndReportsWhatWasDone(t *testing.T) {
+	t.Parallel()
+	for name, refuse := range map[string]func(nar string) failing{
+		"copy":   func(nar string) failing { return failing{copyOf: nar} },
+		"delete": func(nar string) failing { return failing{deleteOf: nar} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := cachetest.New(t)
+			dead := c.Add("dead", "dead")
+			c.Age(old, dead)
+			c.Roots("o/r/main/1-job", old)
+			c.Roots("o/r/main/2-job", day)
+			info, nar := c.Narinfo(dead), c.NAR(dead)
+			before := c.Snapshot()
+
+			st := refuse(nar)
+			st.Storage = open(t, c)
+			report, err := sweep.Sweep(t.Context(), st, clock,
+				sweep.Options{Retention: retention, Grace: grace, DeleteUnrooted: true})
+			if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), nar) {
+				t.Errorf("err = %v, want %v, of %s", err, errRefused, nar)
+			}
+			if got := removedKeys(report); !slices.Equal(got, []string{info}) {
+				t.Errorf("removed %q, want %q", got, info)
+			}
+			if c.Snapshot()[nar] != before[nar] {
+				t.Errorf("%s did not stay as it was", nar)
+			}
+			if !c.Has("roots/o/r/main/1-job") {
+				t.Error("the sweep went on after a failed removal")
+			}
+		})
+	}
+}
+
+func TestSweepNeverLooksInTheTrash(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)
-	dead := c.Add("dead", "dead")
-	c.Age(old, dead)
-	c.Roots("o/r/main/1-job", old)
-	c.Roots("o/r/main/2-job", day)
-	info, nar := c.Narinfo(dead), c.NAR(dead)
+	live, dead := c.Add("live", "live"), c.Add("dead", "dead")
+	c.Age(old, live, dead)
+	c.Roots("o/r/main/1-job", old, dead)
+	c.Roots("o/r/main/2-job", day, live)
+	first := run(t, c)
+	if len(first.Removed) != 3 {
+		t.Fatalf("removed %q, want the dead path and its roots file", removedKeys(first))
+	}
+	for _, r := range first.Removed {
+		c.AgeObject("trash/"+r.Key, old)
+	}
+	// List fails on a symlink, so the sweep would fail if it looked here.
+	if err := os.Symlink("absent", filepath.Join(c.Dir, "trash", "link")); err != nil {
+		t.Fatal(err)
+	}
+	dir := open(t, c)
+	second, err := sweep.Sweep(t.Context(), dir, clock, sweep.Options{Retention: retention, Grace: grace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Removed) != 0 || second.Marked != first.Marked || second.RootsFiles != first.RootsFiles || second.Roots != first.Roots {
+		t.Errorf("the second sweep reports %+v, want nothing removed and the counts of the first, %+v", second, first)
+	}
+	for _, r := range first.Removed {
+		if _, err := dir.Read(t.Context(), "trash/"+r.Key); err != nil {
+			t.Error(err)
+		}
+	}
+}
 
-	report, err := sweep.Sweep(t.Context(), failing{open(t, c), nar}, clock,
-		sweep.Options{Retention: retention, Grace: grace, DeleteUnrooted: true})
-	if !errors.Is(err, errRefused) {
-		t.Errorf("err = %v, want %v", err, errRefused)
+func TestACacheCopiedBackFromTheTrashSubstitutes(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dep := c.Add("dep", "dep")
+	app := c.Add("app", "app", dep)
+	c.Age(old, dep, app)
+	report := runUnrooted(t, c)
+	if c.Has(c.Narinfo(app)) || len(report.Removed) != 4 {
+		t.Fatalf("removed %q, want both paths", removedKeys(report))
 	}
-	if got := deletedKeys(report); !slices.Equal(got, []string{info}) {
-		t.Errorf("deleted %q, want %q", got, info)
+	dir := open(t, c)
+	for _, r := range report.Removed {
+		if err := dir.Copy(t.Context(), "trash/"+r.Key, r.Key); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !c.Has("roots/o/r/main/1-job") {
-		t.Error("the sweep went on after a failed delete")
+	c.CheckFetches(app)
+}
+
+// On S3 the server makes the copies in the trash.
+func TestSweepOfABucketMovesToTheTrash(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	live, dead := c.Add("live", "live"), c.Add("dead", "dead")
+	c.Roots("o/r/main/1-job", 0, dead)
+	c.Roots("o/r/main/2-job", 0, live)
+	bucket := cachetest.NewBucket(t)
+	st := storage.NewS3(bucket.Config)
+	upload := func(key string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(c.Dir, key))
+		if err == nil {
+			err = st.Write(t.Context(), key, data)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bucket.Advance(-old)
+	gone := []string{c.Narinfo(dead), c.NAR(dead), "roots/o/r/main/1-job"}
+	for _, key := range append([]string{c.Narinfo(live), c.NAR(live)}, gone...) {
+		upload(key)
+	}
+	bucket.Advance(old)
+	upload("roots/o/r/main/2-job")
+
+	opts := sweep.Options{Retention: retention, Grace: grace}
+	report, err := sweep.Sweep(t.Context(), st, clock, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := removedKeys(report); !slices.Equal(got, gone) {
+		t.Errorf("removed %q, want %q", got, gone)
+	}
+	for _, key := range gone {
+		if _, err := st.Read(t.Context(), key); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Read(%q) = %v, want fs.ErrNotExist", key, err)
+		}
+		want, err := os.ReadFile(filepath.Join(c.Dir, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := st.Read(t.Context(), "trash/"+key); err != nil || !slices.Equal(got, want) {
+			t.Errorf("trash/%s holds %q, %v, want %q", key, got, err, want)
+		}
+	}
+
+	// Long after, with the trash not emptied.
+	later := func() time.Time { return clock().Add(old) }
+	second, err := sweep.Sweep(t.Context(), st, later, opts)
+	if err != nil || len(second.Removed) != 0 || second.Marked != 1 || second.RootsFiles != 1 {
+		t.Errorf("the second sweep: %+v, %v, want one path marked and nothing removed", second, err)
 	}
 }
 
@@ -532,7 +681,7 @@ func TestUnrootedRefusal(t *testing.T) {
 	const absent = "/nix/store/00000000000000000000000000000000-absent"
 	for _, tc := range []struct {
 		name  string
-		setup func(c *cachetest.Cache) (extraDeleted []string)
+		setup func(c *cachetest.Cache) (extraRemoved []string)
 	}{
 		{
 			name:  "no roots file",
@@ -571,7 +720,7 @@ func TestUnrootedRefusal(t *testing.T) {
 			dir := open(t, c)
 			before := c.Snapshot()
 
-			// A dry run reports everything it would delete and flags that a real sweep would refuse.
+			// A dry run reports everything it would remove and flags that a real sweep would refuse.
 			dry, err := sweep.Sweep(t.Context(), dir, clock, sweep.Options{Retention: retention, Grace: grace, DryRun: true})
 			if err != nil {
 				t.Fatalf("dry run: %v", err)
@@ -579,8 +728,8 @@ func TestUnrootedRefusal(t *testing.T) {
 			if !dry.WouldRefuse {
 				t.Error("dry run: WouldRefuse = false, want true")
 			}
-			if got := deletedKeys(dry); !slices.Equal(got, want) {
-				t.Errorf("dry run deleted %q, want %q", got, want)
+			if got := removedKeys(dry); !slices.Equal(got, want) {
+				t.Errorf("dry run removed %q, want %q", got, want)
 			}
 			if !maps.Equal(before, c.Snapshot()) {
 				t.Error("the dry run changed the cache")
@@ -591,8 +740,8 @@ func TestUnrootedRefusal(t *testing.T) {
 			if !errors.Is(err, sweep.ErrUnrooted) {
 				t.Errorf("err = %v, want %v", err, sweep.ErrUnrooted)
 			}
-			if len(refused.Deleted) != 0 {
-				t.Errorf("refused report deleted %+v, want none", refused.Deleted)
+			if len(refused.Removed) != 0 {
+				t.Errorf("refused report removed %+v, want none", refused.Removed)
 			}
 			if !maps.Equal(before, c.Snapshot()) {
 				t.Error("the refused sweep changed the cache")
@@ -603,8 +752,8 @@ func TestUnrootedRefusal(t *testing.T) {
 			if report.WouldRefuse {
 				t.Error("DeleteUnrooted: WouldRefuse = true, want false")
 			}
-			if got := deletedKeys(report); !slices.Equal(got, want) {
-				t.Errorf("deleted %q, want %q", got, want)
+			if got := removedKeys(report); !slices.Equal(got, want) {
+				t.Errorf("removed %q, want %q", got, want)
 			}
 		})
 	}
@@ -619,7 +768,7 @@ func TestEmptyCacheWithOnlyNixCacheInfo(t *testing.T) {
 	}
 
 	report := run(t, c)
-	if report.WouldRefuse || len(report.Deleted) != 0 || report.Marked != 0 {
+	if report.WouldRefuse || len(report.Removed) != 0 || report.Marked != 0 {
 		t.Errorf("report = %+v, want empty successful sweep", report)
 	}
 	if !c.Has("nix-cache-info") {
@@ -634,7 +783,7 @@ func TestUnrootedWithOnlyYoungPathsSucceeds(t *testing.T) {
 	c.Age(grace-time.Second, young)
 
 	report := run(t, c)
-	if report.WouldRefuse || len(report.Deleted) != 0 {
-		t.Errorf("report = %+v, want no refusal and nothing deleted", report)
+	if report.WouldRefuse || len(report.Removed) != 0 {
+		t.Errorf("report = %+v, want no refusal and nothing removed", report)
 	}
 }

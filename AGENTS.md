@@ -1,8 +1,8 @@
 # AGENTS.md
 
 nix-cache is firefly-engineering's Nix binary cache on a plain bucket: CI pushes closures to it,
-anyone reads it over HTTPS, and a stateless sweep deletes what no kept root reaches. There is no
-server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
+anyone reads it over HTTPS, and a stateless sweep moves to `trash/` what no kept root reaches.
+There is no server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 [`GLOSSARY.md`](GLOSSARY.md).
 
 ## Layout
@@ -45,8 +45,8 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 - No regex parsers: a narinfo is read by a parser of its format.
 - A test builds its cache with the real `nix copy --to file://…`, in a temporary directory, and
   reaches no network.
-- Nothing here deletes from a real bucket outside the sweep. `nix-cache sweep` deletes unless given
-  `--dry-run`, so whatever runs it on a real bucket passes that unless asked to delete.
+- Nothing here deletes from a real bucket outside the sweep. `nix-cache sweep` removes unless given
+  `--dry-run`, so whatever runs it on a real bucket passes that unless asked to remove.
 
 ## Agent skills
 
