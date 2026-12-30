@@ -25,7 +25,9 @@ which runs on Linux or on an Apple silicon Mac.
 ```
 
 It pushes the whole closure of each path, and records the paths as roots, which keep it in the
-cache. A job that uses the action twice gives each use its own `name`. The other inputs are in
+cache. A path whose closure the cache already holds is only recorded: it need not be in the job's
+store. Nix fetches any other path missing from that store from the job's substituters. A job that
+uses the action twice gives each use its own `name`. The other inputs are in
 [`action.yml`](action.yml). The push goes to the organisation's cache unless `cache` names another
 bucket. The secrets are listed in [`docs/cache.md`](docs/cache.md), and are visible to the
 repositories named there.

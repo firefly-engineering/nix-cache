@@ -104,8 +104,9 @@ func notInName(r rune) bool {
 }
 
 // Push takes a push's lock, writes the roots file, copies the closures of the paths, and releases
-// the lock whatever happens. It fails having written nothing when a sweep outlasts the wait. A copy
-// that fails leaves the roots file: what it did copy is kept like the rest.
+// the lock whatever happens. A path whose whole closure the cache holds is only written to the roots
+// file: it need not be in the local store. Push fails having written nothing when a sweep outlasts
+// the wait. A copy that fails leaves the roots file: what it did copy is kept like the rest.
 func Push(ctx context.Context, locks lock.Locks, o Options) (err error) {
 	key, err := o.Roots.Key()
 	if err != nil {
@@ -121,12 +122,23 @@ func Push(ctx context.Context, locks lock.Locks, o Options) (err error) {
 	if err := locks.Storage.Write(ctx, key, []byte(roots)); err != nil {
 		return fmt.Errorf("write %s: %w", key, err)
 	}
-	return nixCopy(ctx, o, roots)
+	toCopy, err := notCached(ctx, locks.Storage, o.Paths)
+	if err != nil {
+		return fmt.Errorf("look for the roots in the cache: %w", err)
+	}
+	if cached := len(o.Paths) - len(toCopy); cached > 0 {
+		locks.Note(fmt.Sprintf("the cache holds the closures of %d of %d roots: they are not copied", cached, len(o.Paths)))
+	}
+	if len(toCopy) == 0 {
+		return nil
+	}
+	return nixCopy(ctx, o, toCopy)
 }
 
-// nixCopy runs `nix copy` on the roots, given on its standard input: there may be more than a
-// command line holds.
-func nixCopy(ctx context.Context, o Options, roots string) (err error) {
+// nixCopy runs `nix copy` on the store paths, given on its standard input: there may be more than a
+// command line holds. Nix first fetches those that are not in the local store from its substituters,
+// and fails naming the ones it cannot get.
+func nixCopy(ctx context.Context, o Options, storePaths []string) (err error) {
 	store := *o.Store
 	if o.SigningKey != "" {
 		dir, tempErr := os.MkdirTemp(o.TempDir, "nix-cache-") // only its owner can read it
@@ -151,7 +163,7 @@ func nixCopy(ctx context.Context, o Options, roots string) (err error) {
 		// Nix remembers for weeks what a cache has: a sweep may have deleted it since.
 		"--narinfo-cache-positive-ttl", "0")
 	cmd.Env = o.Env
-	cmd.Stdin = strings.NewReader(roots)
+	cmd.Stdin = strings.NewReader(strings.Join(storePaths, "\n") + "\n")
 	cmd.Stdout, cmd.Stderr = o.Log, o.Log
 	// GitHub Actions kills a cancelled job after 10 seconds: Nix gets some of them to stop, and the
 	// release of the lock the others.

@@ -24,8 +24,9 @@ const usage = `usage: nix-cache <command>
 A Nix binary cache on a plain bucket: see docs/spec.md.
 
   nix-cache push [flags] [<store path>...]
-                       copy the closures of store paths to a cache; with no
-                       argument, they are read one per line from standard input
+                       copy the closures of store paths to a cache, unless it has
+                       them, and record the paths as roots; with no argument, they
+                       are read one per line from standard input
   nix-cache sweep [flags] <cache>
                        move what no kept root reaches to trash/ in the cache
   nix-cache help       print this

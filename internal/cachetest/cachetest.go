@@ -63,6 +63,13 @@ func (c *Cache) Build(name, content string, references ...string) string {
 	return c.Nix("eval", "--store", c.store(), "--impure", "--raw", "--expr", expr+`"`)
 }
 
+// Forget removes store paths from the test's store, and not from the cache. A path goes before its
+// references, or with them.
+func (c *Cache) Forget(storePaths ...string) {
+	c.t.Helper()
+	c.Nix(append([]string{"store", "delete", "--store", c.store()}, storePaths...)...)
+}
+
 // Env returns the environment for a Nix whose store is the test's.
 func (c *Cache) Env() []string { return append(c.env(), "NIX_REMOTE="+c.store()) }
 
