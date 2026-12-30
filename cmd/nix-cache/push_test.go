@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/firefly-engineering/nix-cache/internal/cachetest"
+	"github.com/firefly-engineering/nix-cache/internal/push"
 	"github.com/firefly-engineering/nix-cache/internal/storage"
 )
 
@@ -384,7 +385,7 @@ func TestActionScript(t *testing.T) {
 	}
 	nix := fakeNix(t, `if env | grep -q "a secret"; then exit 1; fi; echo `+pkg)
 
-	push := func(env map[string]string) map[string]string {
+	runAction := func(env map[string]string) map[string]string {
 		t.Helper()
 		all := map[string]string{
 			"PATH": filepath.Dir(nix) + ":" + os.Getenv("PATH"), "RUNNER_TEMP": t.TempDir(), "GITHUB_ACTION_PATH": root,
@@ -418,9 +419,9 @@ func TestActionScript(t *testing.T) {
 		return flags
 	}
 
-	base := push(nil)
+	base := runAction(nil)
 	for name, want := range map[string]string{
-		"--to": "s3://b?region=auto", "--repo": "o/r", "--ref": "refs/heads/main", "--commit": "c1",
+		"--to": "s3://b?region=auto", "--repo": "o/r", "--ref": "refs/heads/main", "--commit": "c1.7.1",
 	} {
 		if base[name] != want {
 			t.Errorf("%s is %q, want %q", name, base[name], want)
@@ -433,7 +434,29 @@ func TestActionScript(t *testing.T) {
 		t.Error("paths are required by default")
 	}
 
-	next := push(map[string]string{"GITHUB_SHA": "c2", "GITHUB_RUN_ID": "8", "PUSH_REQUIRE_PATHS": "true"})
+	rootsKey := func(flags map[string]string) string {
+		t.Helper()
+		key, err := (push.RootsKey{
+			Repo: flags["--repo"], Ref: flags["--ref"], Commit: flags["--commit"], Job: flags["--job"],
+		}).Key()
+		if err != nil {
+			t.Fatalf("roots key for %v: %v", flags, err)
+		}
+		return key
+	}
+
+	// Two attempts or two runs of the same commit write different roots keys for the same job.
+	retry := runAction(map[string]string{"GITHUB_RUN_ATTEMPT": "2"})
+	rerun := runAction(map[string]string{"GITHUB_RUN_ID": "8"})
+	if retry["--job"] != base["--job"] || rerun["--job"] != base["--job"] {
+		t.Errorf("--job changed across attempts: base %q, retry %q, rerun %q", base["--job"], retry["--job"], rerun["--job"])
+	}
+	attemptKeys := map[string]bool{rootsKey(base): true, rootsKey(retry): true, rootsKey(rerun): true}
+	if len(attemptKeys) != 3 {
+		t.Errorf("three attempts of one commit wrote roots keys %v", attemptKeys)
+	}
+
+	next := runAction(map[string]string{"GITHUB_SHA": "c2", "GITHUB_RUN_ID": "8", "PUSH_REQUIRE_PATHS": "true"})
 	if next["--job"] != base["--job"] {
 		t.Errorf("--job is %q, then %q at the next commit", base["--job"], next["--job"])
 	}
@@ -449,7 +472,7 @@ func TestActionScript(t *testing.T) {
 		{"PUSH_NAME": "docs"},
 	}
 	for _, env := range others {
-		flags := push(env)
+		flags := runAction(env)
 		jobs[flags["--job"]], ids[flags["--run-id"]] = true, true
 	}
 	if want := 1 + len(others); len(jobs) != want || len(ids) != want {

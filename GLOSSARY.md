@@ -12,10 +12,12 @@ _Avoid_: upload, publish.
 **Sweep**: one run of the garbage collection: it deletes what no kept root reaches.
 _Avoid_: GC run, cleanup.
 
-**Kept root**: a root a sweep starts from: one of the newest roots file of its ref and job, or of
-a roots file younger than the retention.
+**Kept root**: a root a sweep starts from: one of the newest roots file of its ref and job, of the
+newest complete roots file of its ref and job (one with at least one root, each with a narinfo in
+the cache), or of a roots file younger than the retention.
 
-**Retention**: how long a roots file keeps its roots when a newer one exists for its ref and job.
+**Retention**: how long a roots file keeps its roots once it is no longer the newest, or the newest
+complete one, of its ref and job.
 
 **Grace period**: the age under which a sweep deletes no object, whatever reaches it.
 

@@ -59,9 +59,10 @@ A lock's first line says who holds it, for a person to read. Its second is rando
 lock from any other: a holder removes only its own.
 
 A roots file's time is its object's creation time. In `<commit>-<job>`, `<commit>` ends at the
-first `-` and everything after it is `<job>` (dashes included). `<job>` must be distinct for each
-push of a commit, matrix legs included. Nothing else in the bucket is state: a sweep reads only
-what this table lists.
+first `-` and everything after it is `<job>` (dashes included). `<commit>` also tells run attempts
+of the same commit apart, so a re-run does not replace an earlier roots file. `<job>` must be
+distinct for each push of a commit, matrix legs included. Nothing else in the bucket is state: a
+sweep reads only what this table lists.
 
 ## 5. Push
 
@@ -78,8 +79,10 @@ if told that there must be one (`--require-paths`).
    sees these roots. `<job>` has no slash, differs between any two pushes of a commit, and is the
    same at the next commit. GitHub's own `github.job` is not enough: every leg of a matrix has the
    same. The action adds the system and a digest of the workflow, the job, the matrix values and an
-   optional name. `<commit>` has no dash, so the first one ends it. `<ref>` is the full one,
-   `refs/heads/main`: a branch and a tag may share a short name.
+   optional name. `<commit>` has no dash, so the first one ends it; the action appends the run id
+   and attempt (`<commit>.<run id>.<attempt>`) so each attempt writes its own roots file instead of
+   replacing an earlier one. `<ref>` is the full one, `refs/heads/main`: a branch and a tag may
+   share a short name.
 4. `nix copy --to 's3://…?secret-key=…'` the closures, with Nix's memory of what the
    cache has turned off (`narinfo-cache-positive-ttl`): a sweep may have deleted it since.
 5. Delete `locks/push/<run id>`, on failure and on a signal too.
@@ -102,7 +105,10 @@ bucket, but not sign a path.
 2. Wait until no fresh `locks/push/*` remains, up to a limit (`--wait`, 1 hour); give up and remove
    the lock if pushes never drain.
 3. Choose the kept roots: for each `<owner>/<repo>/<ref>` and `<job>`, the newest roots file,
-   plus every roots file younger than the retention.
+   the newest complete roots file, and every roots file younger than the retention. A roots file is
+   complete when it lists at least one root and every root has a narinfo in the cache (Nix adds a
+   path only after its references, so a root's narinfo means its closure was copied). Files of one
+   ref and job with the same creation time are treated alike.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
    is missing is reported, never fatal.
 5. Delete, among objects older than the grace period: every narinfo not marked, then every NAR
@@ -122,6 +128,7 @@ What can still go wrong, and what covers it:
 |---|---|
 | A sweep deletes what a concurrent push skipped as present | the two locks |
 | A sweep runs against a bucket whose roots are missing or empty | it refuses to delete narinfos when no path is marked, unless `--delete-unrooted` is given |
+| A failed push leaves a roots file whose roots are missing from the cache | each run attempt writes its own roots key, and the sweep also keeps the newest complete roots file of the ref and job |
 | A wrong sweep | the bucket's soft delete keeps deleted objects for the grace period |
 | A client remembers a deleted path (Nix caches a narinfo lookup for up to 30 days) and fails to fetch it | it builds locally with `fallback = true`; retention keeps this to paths nobody has built for a month |
 
