@@ -19,6 +19,7 @@ server and no database. Read [`docs/spec.md`](docs/spec.md) first; terms are in
 | `action.yml`, `action/push.sh` | the GitHub action around `nix-cache push`, for other repositories |
 | `nix/package.nix` | the package |
 | `docs/spec.md` | the specification |
+| `docs/cache.md` | the real bucket: its names, hostname, public key and secrets' names |
 | `docs/agents/` | how agents use the issue tracker, the triage labels and the domain docs |
 
 ## Development
