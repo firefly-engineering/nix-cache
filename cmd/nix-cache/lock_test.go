@@ -257,6 +257,7 @@ func TestParseCache(t *testing.T) {
 		{arg: "file:///cache", dir: "/cache"},
 		{arg: "s3://b", region: "us-east-1"},
 		{arg: "s3://b?endpoint=host:1&region=auto", endpoint: "https://host:1", region: "auto"},
+		{arg: "s3://b?endpoint=host:1&region=auto&compression=zstd&compression-level=9", endpoint: "https://host:1", region: "auto"},
 		{arg: "s3://b?endpoint=host&scheme=http", endpoint: "http://host", region: "us-east-1"},
 		{arg: "s3://b?endpoint=http://host", endpoint: "http://host", region: "us-east-1"},
 	} {
@@ -273,6 +274,9 @@ func TestParseCache(t *testing.T) {
 		}
 		if b := got.bucket; b == nil || b.Bucket != "b" || b.Endpoint != tc.endpoint || b.Region != tc.region || b.Credentials.AccessKeyID != "id" {
 			t.Errorf("%s = %+v", tc.arg, got.bucket)
+		}
+		if got.nixURL.String() != tc.arg {
+			t.Errorf("%s: nixURL = %q, want %q", tc.arg, got.nixURL.String(), tc.arg)
 		}
 	}
 

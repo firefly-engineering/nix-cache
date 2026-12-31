@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/firefly-engineering/nix-cache/internal/cachetest"
+	"github.com/firefly-engineering/nix-cache/internal/narinfo"
 	"github.com/firefly-engineering/nix-cache/internal/push"
 	"github.com/firefly-engineering/nix-cache/internal/storage"
 )
@@ -467,6 +469,7 @@ func TestPushRefuses(t *testing.T) {
 		{"a job with a slash", pushArgs("c", "1", "--job=a/b", p), 2, "a/b"},
 		{"a ref that leaves its place", pushArgs("c", "1", "--ref=../../x", p), 2, "../../x"},
 		{"a cache it cannot write", pushArgs("https://host", "1", p), 2, "https://host"},
+		{"a bucket's unknown parameter", pushArgs("s3://bucket?parallel-compression=true", "1", p), 2, "parallel-compression"},
 		{"a relative path", pushArgs("c", "1", "result"), 2, "result"},
 		{"a file of a store path", pushArgs("c", "1", p+"/bin/p"), 2, "/bin/p"},
 		{"an output of a derivation", pushArgs("c", "1", p+"^out"), 2, "^out"},
@@ -625,5 +628,213 @@ func TestActionScript(t *testing.T) {
 	}
 	if want := 1 + len(others); len(jobs) != want || len(ids) != want {
 		t.Errorf("%d pushes of one commit have the jobs %v and the lock ids %v", want, jobs, ids)
+	}
+}
+
+// actionDefaultCache reads the default value of the `cache` input from action.yml.
+func actionDefaultCache(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../action.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inCache := false
+	for line := range strings.Lines(string(raw)) {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "  cache:" {
+			inCache = true
+			continue
+		}
+		if !inCache {
+			continue
+		}
+		if trimmed != "" && !strings.HasPrefix(trimmed, "    ") {
+			break
+		}
+		if val, ok := strings.CutPrefix(trimmed, "    default:"); ok {
+			return strings.TrimSpace(val)
+		}
+	}
+	t.Fatal("action.yml has no default for inputs.cache")
+	return ""
+}
+
+func TestActionDefaultCache(t *testing.T) {
+	t.Parallel()
+	raw := actionDefaultCache(t)
+	loc, err := parseCache(raw, testSystem("/work"))
+	if err != nil {
+		t.Fatalf("parseCache(%q): %v", raw, err)
+	}
+	if loc.bucket == nil || loc.bucket.Bucket != "nix-cache" || loc.bucket.Region != "auto" {
+		t.Fatalf("bucket = %+v", loc.bucket)
+	}
+	q := loc.nixURL.Query()
+	if got := q.Get("compression"); got != "zstd" {
+		t.Errorf("compression = %q, want %q", got, "zstd")
+	}
+	if got := q.Get("compression-level"); got != "9" {
+		t.Errorf("compression-level = %q, want %q", got, "9")
+	}
+}
+
+// bucketURL returns the s3:// cache URL for an in-process test bucket.
+func bucketURL(bucket *cachetest.Bucket) string {
+	return "s3://" + bucket.Config.Bucket + "?region=auto&endpoint=" + url.QueryEscape(bucket.Config.Endpoint)
+}
+
+func TestPushPassesCompressionToNix(t *testing.T) {
+	t.Parallel()
+	const p = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-p"
+	for _, signingKey := range []string{"", "signing secret"} {
+		name := "unsigned"
+		if signingKey != "" {
+			name = "signed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bucket := cachetest.NewBucket(t)
+			toFile := filepath.Join(t.TempDir(), "to-url")
+			nix := fakeNix(t, `
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--to" ]; then
+		printf '%s' "$2" > `+toFile+`
+		exit 0
+	fi
+	shift
+done
+echo "no --to argument" >&2
+exit 1
+`)
+			sys := testSystem(t.TempDir())
+			sys.environ = []string{"PATH=" + os.Getenv("PATH"), "AWS_ACCESS_KEY_ID=id", "AWS_SECRET_ACCESS_KEY=secret"}
+			sys.tempDir = t.TempDir()
+			sys.in = strings.NewReader(p)
+			if signingKey != "" {
+				sys = withVar(sys, signingKeyVar, signingKey)
+			}
+			to := bucketURL(bucket) + "&compression=zstd&compression-level=9"
+			if status, _, errw := runIn(t, sys, pushArgs(to, "1", "--nix", nix)); status != 0 {
+				t.Fatalf("status %d, stderr %q", status, errw)
+			}
+			raw, err := os.ReadFile(toFile)
+			if err != nil {
+				t.Fatalf("read recorded --to URL: %v", err)
+			}
+			got, err := url.Parse(string(raw))
+			if err != nil {
+				t.Fatalf("parse --to URL %q: %v", raw, err)
+			}
+			if got.Scheme != "s3" || got.Host != bucket.Config.Bucket {
+				t.Errorf("store URL = %q, want s3://%s", got, bucket.Config.Bucket)
+			}
+			q := got.Query()
+			if q.Get("compression") != "zstd" || q.Get("compression-level") != "9" {
+				t.Errorf("query = %q, want compression=zstd and compression-level=9", got.RawQuery)
+			}
+			if q.Get("region") != "auto" || q.Get("endpoint") != bucket.Config.Endpoint {
+				t.Errorf("query = %q, want region=auto and endpoint=%s", got.RawQuery, bucket.Config.Endpoint)
+			}
+			if (q.Get("secret-key") != "") != (signingKey != "") {
+				t.Errorf("secret-key presence in %q did not match signingKey=%q", got.RawQuery, signingKey)
+			}
+		})
+	}
+}
+
+func TestPushDefaultCompressionAndMixedSweep(t *testing.T) {
+	t.Parallel()
+	bucket := cachetest.NewBucket(t)
+	c := cachetest.New(t)
+	shared := c.Build("shared", "shared")
+	keptXz := c.Build("kept-xz", "kept-xz", shared)
+	deadXz := c.Build("dead-xz", "dead-xz")
+	keptZst := c.Build("kept-zst", "kept-zst", shared)
+	deadZst := c.Build("dead-zst", "dead-zst")
+
+	// Start from the action's default cache URL, pointing only the bucket and endpoint at the test server.
+	u, err := url.Parse(actionDefaultCache(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("endpoint", bucket.Config.Endpoint)
+	u.Host = bucket.Config.Bucket
+	u.RawQuery = q.Encode()
+	toDefault := u.String()
+	toPlain := bucketURL(bucket)
+
+	pushTo := func(to, commit string, paths ...string) {
+		t.Helper()
+		sys := pushSystem(t, c, strings.Join(paths, "\n"))
+		sys = withVar(withVar(sys, "AWS_ACCESS_KEY_ID", "id"), "AWS_SECRET_ACCESS_KEY", "secret")
+		if status, _, errw := runIn(t, sys, pushArgs(to, commit)); status != 0 {
+			t.Fatalf("push %s to %s: status %d, stderr %q", commit, to, status, errw)
+		}
+	}
+
+	// Push both xz (plain) and zstd (default URL) closures 50 days ago so they are past the grace period.
+	bucket.Advance(-50 * day)
+	pushTo(toPlain, "1", keptXz, deadXz)
+	pushTo(toDefault, "2", keptZst, deadZst)
+
+	st := storage.NewS3(bucket.Config)
+	checkCompression := func(storePath, wantComp, wantExt string) string {
+		t.Helper()
+		data, err := st.Read(t.Context(), c.Narinfo(storePath))
+		if err != nil {
+			t.Fatalf("read narinfo for %s: %v", storePath, err)
+		}
+		if !strings.Contains("\n"+string(data), "\nCompression: "+wantComp+"\n") {
+			t.Errorf("%s narinfo lacks Compression: %s:\n%s", storePath, wantComp, data)
+		}
+		info, err := narinfo.Parse(data)
+		if err != nil {
+			t.Fatalf("parse narinfo for %s: %v", storePath, err)
+		}
+		if !strings.HasSuffix(info.URL, wantExt) {
+			t.Errorf("%s URL = %q, want suffix %q", storePath, info.URL, wantExt)
+		}
+		if _, err := st.Read(t.Context(), info.URL); err != nil {
+			t.Fatalf("read NAR %s for %s: %v", info.URL, storePath, err)
+		}
+		return info.URL
+	}
+
+	sharedNAR := checkCompression(shared, "xz", ".nar.xz")
+	keptXzNAR := checkCompression(keptXz, "xz", ".nar.xz")
+	deadXzNAR := checkCompression(deadXz, "xz", ".nar.xz")
+	keptZstNAR := checkCompression(keptZst, "zstd", ".nar.zst")
+	deadZstNAR := checkCompression(deadZst, "zstd", ".nar.zst")
+
+	// A fresh push roots only keptXz and keptZst, leaving deadXz and deadZst unreachable.
+	bucket.Advance(50 * day)
+	pushTo(toDefault, "3", keptXz, keptZst)
+
+	if status, _, errw := runIn(t, testSystem(t.TempDir()), []string{"sweep", "--wait=0s", toDefault}); status != 0 {
+		t.Fatalf("sweep: status %d, stderr %q", status, errw)
+	}
+
+	for _, kept := range []string{
+		c.Narinfo(shared), sharedNAR,
+		c.Narinfo(keptXz), keptXzNAR,
+		c.Narinfo(keptZst), keptZstNAR,
+		"roots/o/r/refs/heads/main/3-job",
+	} {
+		if _, err := st.Read(t.Context(), kept); err != nil {
+			t.Errorf("kept object %s is missing after sweep: %v", kept, err)
+		}
+	}
+	for _, gone := range []string{
+		c.Narinfo(deadXz), deadXzNAR,
+		c.Narinfo(deadZst), deadZstNAR,
+		rootsOf1, rootsOf2,
+	} {
+		if _, err := st.Read(t.Context(), gone); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("removed object %s still present: err = %v", gone, err)
+		}
+		if _, err := st.Read(t.Context(), "trash/"+gone); err != nil {
+			t.Errorf("removed object trash/%s missing: %v", gone, err)
+		}
 	}
 }

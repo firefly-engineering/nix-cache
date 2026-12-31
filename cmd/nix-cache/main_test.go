@@ -355,7 +355,7 @@ func TestSweepRefuses(t *testing.T) {
 		{"a file URL with parameters", []string{"file:///cache?compression=none"}, 2, "compression"},
 		{"a bucket with no name", []string{"s3://?region=auto"}, 2, "s3://<bucket>"},
 		{"a path in a bucket", []string{"s3://bucket/dir"}, 2, "s3://<bucket>"},
-		{"a bucket's unknown parameter", []string{"s3://bucket?compression=zstd"}, 2, "compression"},
+		{"a bucket's unknown parameter", []string{"s3://bucket?parallel-compression=true"}, 2, "parallel-compression"},
 		{"an endpoint that is not HTTP", []string{"s3://bucket?endpoint=ftp://host"}, 2, "ftp://host"},
 		{"a negative age", []string{"--grace=-1d", "a"}, 2, "grace"},
 		{"an age that overflows", []string{"--retention=999999d", "a"}, 2, "retention"},

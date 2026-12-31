@@ -62,7 +62,7 @@ func directory(dir string) location {
 }
 
 // parseBucket reads the URL of Nix's S3 store, of which it takes the parameters that say where the
-// bucket is and no other.
+// bucket is, plus the compression parameters passed through to Nix, and no other.
 func parseBucket(u *url.URL, sys system) (*storage.S3Config, error) {
 	if u.Host == "" || u.User != nil || strings.Trim(u.Path, "/") != "" || u.Fragment != "" {
 		return nil, errors.New("not the URL of a bucket, s3://<bucket>")
@@ -81,6 +81,8 @@ func parseBucket(u *url.URL, sys system) (*storage.S3Config, error) {
 			cfg.Region = value
 		case "scheme":
 			scheme = value
+		case "compression", "compression-level":
+			// Passed through to Nix unchanged; does not affect how the bucket is opened.
 		default:
 			return nil, fmt.Errorf("unknown parameter %q", name)
 		}
