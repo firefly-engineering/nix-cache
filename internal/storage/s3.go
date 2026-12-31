@@ -63,16 +63,7 @@ func NewS3(cfg S3Config) *S3 {
 
 // List implements Storage. An object's creation time is its last modification, to the second.
 func (b *S3) List(ctx context.Context, prefix string) ([]Object, error) {
-	return b.list(ctx, &s3.ListObjectsV2Input{Prefix: &prefix})
-}
-
-// ListTop implements Storage.
-func (b *S3) ListTop(ctx context.Context) ([]Object, error) {
-	return b.list(ctx, &s3.ListObjectsV2Input{Delimiter: aws.String("/")})
-}
-
-func (b *S3) list(ctx context.Context, in *s3.ListObjectsV2Input) ([]Object, error) {
-	in.Bucket = b.bucket
+	in := &s3.ListObjectsV2Input{Bucket: b.bucket, Prefix: &prefix}
 	var objects []Object
 	pages := s3.NewListObjectsV2Paginator(b.client, in)
 	for pages.HasMorePages() {

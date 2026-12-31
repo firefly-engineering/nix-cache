@@ -66,6 +66,13 @@ cat "$err_file" >&2
 
 readonly max_summary_lines=200
 tab=$'\t'
+cache_objects=""
+cache_nars=""
+cache_narinfos=""
+cache_roots_files=""
+cache_locks=""
+cache_trash=""
+cache_other=""
 roots_kept=""
 paths_marked=""
 objects_removed=""
@@ -88,6 +95,27 @@ while IFS= read -r line; do
             if [ "$missing_count" -le "$max_summary_lines" ]; then
                 missing_sample+=("$line")
             fi
+            ;;
+        "cache objects: "*)
+            cache_objects="${line#cache objects: }"
+            ;;
+        "  NARs: "*)
+            cache_nars="${line#  NARs: }"
+            ;;
+        "  narinfos: "*)
+            cache_narinfos="${line#  narinfos: }"
+            ;;
+        "  roots files: "*)
+            cache_roots_files="${line#  roots files: }"
+            ;;
+        "  locks: "*)
+            cache_locks="${line#  locks: }"
+            ;;
+        "  trash: "*)
+            cache_trash="${line#  trash: }"
+            ;;
+        "  other: "*)
+            cache_other="${line#  other: }"
             ;;
         "roots kept: "*)
             roots_kept="${line#roots kept: }"
@@ -164,10 +192,19 @@ write_summary() {
         done
     fi
 
-    if [ -n "$roots_kept" ] || [ -n "$paths_marked" ] || [ -n "$objects_removed" ] || [ -n "$missing_refs" ]; then
+    if [ -n "$cache_objects" ] || [ -n "$roots_kept" ] || [ -n "$paths_marked" ] || [ -n "$objects_removed" ] || [ -n "$missing_refs" ]; then
         echo
         echo "| Metric | Value |"
         echo "|---|---|"
+        if [ -n "$cache_objects" ]; then
+            echo "| Cache objects | $cache_objects |"
+            echo "| — NARs | $cache_nars |"
+            echo "| — narinfos | $cache_narinfos |"
+            echo "| — roots files | $cache_roots_files |"
+            echo "| — locks | $cache_locks |"
+            echo "| — trash | $cache_trash |"
+            echo "| — other | $cache_other |"
+        fi
         echo "| Roots kept | $roots_kept |"
         echo "| Paths marked | $paths_marked |"
         echo "| $removed_label | $objects_removed |"

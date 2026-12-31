@@ -568,7 +568,7 @@ func TestFailedRemovalStopsAndReportsWhatWasDone(t *testing.T) {
 	}
 }
 
-func TestSweepNeverLooksInTheTrash(t *testing.T) {
+func TestSweepNeverReadsOrRemovesTheTrash(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)
 	live, dead := c.Add("live", "live"), c.Add("dead", "dead")
@@ -582,17 +582,30 @@ func TestSweepNeverLooksInTheTrash(t *testing.T) {
 	for _, r := range first.Removed {
 		c.AgeObject("trash/"+r.Key, old)
 	}
-	// List fails on a symlink, so the sweep would fail if it looked here.
-	if err := os.Symlink("absent", filepath.Join(c.Dir, "trash", "link")); err != nil {
-		t.Fatal(err)
-	}
 	dir := open(t, c)
-	second, err := sweep.Sweep(t.Context(), dir, clock, sweep.Options{Retention: retention, Grace: grace})
+	// Invalid state under trash/ would fail the sweep if it ever read or classified it as live.
+	badNarinfo := writeAged(t, c, "trash/broken.narinfo", "not a narinfo", old)
+	badRoots := writeAged(t, c, "trash/roots/bad", "not a store path", old)
+
+	spy := &spyStorage{Storage: dir}
+	second, err := sweep.Sweep(t.Context(), spy, clock, sweep.Options{Retention: retention, Grace: grace})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(second.Removed) != 0 || second.Marked != first.Marked || second.RootsFiles != first.RootsFiles || second.Roots != first.Roots {
 		t.Errorf("the second sweep reports %+v, want nothing removed and the counts of the first, %+v", second, first)
+	}
+	wantTrash := sweep.Tally{Objects: len(first.Removed) + 2, Bytes: first.Bytes() + badNarinfo + badRoots}
+	if second.Holdings.Trash != wantTrash {
+		t.Errorf("Trash = %+v, want %+v", second.Holdings.Trash, wantTrash)
+	}
+	if second.Holdings.Narinfos.Objects != 1 || second.Holdings.NARs.Objects != 1 || second.Holdings.RootsFiles.Objects != 1 {
+		t.Errorf("live holdings included trash: %+v", second.Holdings)
+	}
+	for _, key := range slices.Concat(spy.reads, spy.copies, spy.deletes) {
+		if strings.HasPrefix(key, sweep.TrashPrefix) {
+			t.Errorf("sweep touched %s", key)
+		}
 	}
 	for _, r := range first.Removed {
 		if _, err := dir.Read(t.Context(), "trash/"+r.Key); err != nil {
@@ -785,5 +798,222 @@ func TestUnrootedWithOnlyYoungPathsSucceeds(t *testing.T) {
 	report := run(t, c)
 	if report.WouldRefuse || len(report.Removed) != 0 {
 		t.Errorf("report = %+v, want no refusal and nothing removed", report)
+	}
+}
+
+// spyStorage records listing calls and keys read, copied or deleted.
+type spyStorage struct {
+	storage.Storage
+	lists   int
+	reads   []string
+	copies  []string
+	deletes []string
+}
+
+func (s *spyStorage) List(ctx context.Context, prefix string) ([]storage.Object, error) {
+	s.lists++
+	return s.Storage.List(ctx, prefix)
+}
+
+func (s *spyStorage) Read(ctx context.Context, key string) ([]byte, error) {
+	s.reads = append(s.reads, key)
+	return s.Storage.Read(ctx, key)
+}
+
+func (s *spyStorage) Copy(ctx context.Context, from, to string) error {
+	s.copies = append(s.copies, from)
+	return s.Storage.Copy(ctx, from, to)
+}
+
+func (s *spyStorage) Delete(ctx context.Context, key string) error {
+	s.deletes = append(s.deletes, key)
+	return s.Storage.Delete(ctx, key)
+}
+
+func writeAged(t *testing.T, c *cachetest.Cache, key, data string, age time.Duration) int64 {
+	t.Helper()
+	full := filepath.Join(c.Dir, filepath.FromSlash(key))
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.AgeObject(key, age)
+	return int64(len(data))
+}
+
+func TestHoldingsByKindAndTrashApart(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dir := open(t, c)
+
+	const (
+		liveHash = "00000000000000000000000000000001"
+		deadHash = "00000000000000000000000000000002"
+		livePath = "/nix/store/" + liveHash + "-live"
+		deadPath = "/nix/store/" + deadHash + "-dead"
+	)
+
+	// Narinfos (top-level *.narinfo)
+	narinfoBytes := writeAged(t, c, liveHash+".narinfo",
+		"StorePath: "+livePath+"\nURL: nar/live.nar.xz\nReferences:\n", old)
+	narinfoBytes += writeAged(t, c, deadHash+".narinfo",
+		"StorePath: "+deadPath+"\nURL: nar/dead.nar.xz\nReferences:\n", old)
+
+	// NARs (nar/*)
+	narBytes := writeAged(t, c, "nar/live.nar.xz", strings.Repeat("L", 1200), old)
+	narBytes += writeAged(t, c, "nar/dead.nar.xz", strings.Repeat("D", 3400), old)
+
+	// Roots files (roots/*)
+	rootsBytes := writeAged(t, c, "roots/o/r/main/1-job", deadPath+"\n", old)
+	rootsBytes += writeAged(t, c, "roots/o/r/main/2-job", livePath+"\n", day)
+
+	// Locks (locks/*)
+	pushLockBytes := writeAged(t, c, "locks/push/99", "push-holder\nrand1\n", day)
+	sweepLockBytes := writeAged(t, c, "locks/sweep", "sweep-holder\nrand2\n", day)
+
+	// Trash (trash/*): includes a trashed narinfo, NAR and roots file, plus invalid content
+	// that would fail the sweep if it ever read or classified trash as live state.
+	trashBytes := writeAged(t, c, "trash/"+deadHash+".narinfo", "not a valid narinfo", old)
+	trashBytes += writeAged(t, c, "trash/nar/old.nar.xz", strings.Repeat("T", 5000), old)
+	trashBytes += writeAged(t, c, "trash/roots/o/r/main/bad-roots", "not a store path", old)
+
+	// Other: nix-cache-info, a nested *.narinfo (not top-level), and an unknown prefix.
+	otherBytes := writeAged(t, c, "nix-cache-info", "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 41\n", old)
+	otherBytes += writeAged(t, c, "extra/nested.narinfo", "nested", old)
+	otherBytes += writeAged(t, c, "narrow", "not-a-nar", old)
+
+	want := sweep.Holdings{
+		NARs:       sweep.Tally{Objects: 2, Bytes: narBytes},
+		Narinfos:   sweep.Tally{Objects: 2, Bytes: narinfoBytes},
+		RootsFiles: sweep.Tally{Objects: 2, Bytes: rootsBytes},
+		Locks:      sweep.Tally{Objects: 2, Bytes: pushLockBytes + sweepLockBytes},
+		Trash:      sweep.Tally{Objects: 3, Bytes: trashBytes},
+		Other:      sweep.Tally{Objects: 3, Bytes: otherBytes},
+	}
+	wantTotal := sweep.Tally{
+		Objects: 14,
+		Bytes:   narBytes + narinfoBytes + rootsBytes + pushLockBytes + sweepLockBytes + trashBytes + otherBytes,
+	}
+
+	opts := sweep.Options{Retention: retention, Grace: grace, DryRun: true}
+	dry, err := sweep.Sweep(t.Context(), dir, clock, opts)
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if dry.Holdings != want {
+		t.Errorf("dry Holdings = %+v, want %+v", dry.Holdings, want)
+	}
+	if got := dry.Holdings.Total(); got != wantTotal {
+		t.Errorf("dry Total = %+v, want %+v", got, wantTotal)
+	}
+
+	// OwnLock omits that lock from Locks and Total, without hiding other locks.
+	withOwnLock := opts
+	withOwnLock.OwnLock = "locks/sweep"
+	ownDry, err := sweep.Sweep(t.Context(), dir, clock, withOwnLock)
+	if err != nil {
+		t.Fatalf("dry run with OwnLock: %v", err)
+	}
+	wantWithoutOwn := want
+	wantWithoutOwn.Locks = sweep.Tally{Objects: 1, Bytes: pushLockBytes}
+	if ownDry.Holdings != wantWithoutOwn {
+		t.Errorf("OwnLock Holdings = %+v, want %+v", ownDry.Holdings, wantWithoutOwn)
+	}
+	if got := ownDry.Holdings.Total(); got != (sweep.Tally{Objects: wantTotal.Objects - 1, Bytes: wantTotal.Bytes - sweepLockBytes}) {
+		t.Errorf("OwnLock Total = %+v", got)
+	}
+
+	// A real sweep removes dead objects and reports the same pre-removal holdings as the dry run.
+	opts.DryRun = false
+	real, err := sweep.Sweep(t.Context(), dir, clock, opts)
+	if err != nil {
+		t.Fatalf("real run: %v", err)
+	}
+	if !reflect.DeepEqual(real, dry) {
+		t.Errorf("real report = %+v, dry = %+v", real, dry)
+	}
+	if len(real.Removed) != 3 {
+		t.Errorf("removed %q, want 3 dead objects", removedKeys(real))
+	}
+}
+
+func TestSweepListsStorageOnce(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	dir := open(t, c)
+
+	const (
+		liveHash = "00000000000000000000000000000001"
+		livePath = "/nix/store/" + liveHash + "-live"
+	)
+	writeAged(t, c, liveHash+".narinfo", "StorePath: "+livePath+"\nURL: nar/live.nar.xz\nReferences:\n", old)
+	writeAged(t, c, "nar/live.nar.xz", "payload", old)
+	writeAged(t, c, "roots/o/r/main/1-job", livePath+"\n", day)
+	writeAged(t, c, "locks/push/1", "holder\nrand\n", day)
+	writeAged(t, c, "trash/"+liveHash+".narinfo", "corrupt", old)
+	writeAged(t, c, "trash/nar/old.nar.xz", "trashed", old)
+	writeAged(t, c, "nix-cache-info", "StoreDir: /nix/store\n", old)
+
+	spy := &spyStorage{Storage: dir}
+	report, err := sweep.Sweep(t.Context(), spy, clock, sweep.Options{Retention: retention, Grace: grace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spy.lists != 1 {
+		t.Errorf("List calls = %d, want 1", spy.lists)
+	}
+	wantReads := []string{liveHash + ".narinfo", "roots/o/r/main/1-job"}
+	if !slices.Equal(spy.reads, wantReads) {
+		t.Errorf("Read called on %q, want only %q", spy.reads, wantReads)
+	}
+	if len(spy.copies) != 0 || len(spy.deletes) != 0 || len(report.Removed) != 0 {
+		t.Errorf("unexpected mutations: copies=%q deletes=%q removed=%+v", spy.copies, spy.deletes, report.Removed)
+	}
+}
+
+func TestHoldingsOnBucket(t *testing.T) {
+	t.Parallel()
+	bucket := cachetest.NewBucket(t)
+	st := storage.NewS3(bucket.Config)
+	write := func(key, data string) int64 {
+		t.Helper()
+		if err := st.Write(t.Context(), key, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		return int64(len(data))
+	}
+	const (
+		liveHash = "00000000000000000000000000000001"
+		livePath = "/nix/store/" + liveHash + "-live"
+	)
+	bucket.Advance(-old)
+	ni := write(liveHash+".narinfo", "StorePath: "+livePath+"\nURL: nar/live.nar.xz\nReferences:\n")
+	nar := write("nar/live.nar.xz", strings.Repeat("A", 2500))
+	trash := write("trash/nar/gone.nar.xz", strings.Repeat("B", 700))
+	other := write("nix-cache-info", "StoreDir: /nix/store\n")
+	bucket.Advance(old)
+	rf := write("roots/o/r/main/1-job", livePath+"\n")
+	lk := write("locks/push/1", "holder\nrand\n")
+
+	spy := &spyStorage{Storage: st}
+	report, err := sweep.Sweep(t.Context(), spy, clock, sweep.Options{Retention: retention, Grace: grace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spy.lists != 1 {
+		t.Errorf("List calls = %d, want 1", spy.lists)
+	}
+	want := sweep.Holdings{
+		NARs:       sweep.Tally{Objects: 1, Bytes: nar},
+		Narinfos:   sweep.Tally{Objects: 1, Bytes: ni},
+		RootsFiles: sweep.Tally{Objects: 1, Bytes: rf},
+		Locks:      sweep.Tally{Objects: 1, Bytes: lk},
+		Trash:      sweep.Tally{Objects: 1, Bytes: trash},
+		Other:      sweep.Tally{Objects: 1, Bytes: other},
+	}
+	if report.Holdings != want {
+		t.Errorf("Holdings = %+v, want %+v", report.Holdings, want)
 	}
 }

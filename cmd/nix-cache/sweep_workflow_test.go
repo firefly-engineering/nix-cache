@@ -402,6 +402,13 @@ func TestSweepScriptWithRealNixCacheBinary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"## Sweep (dry run)",
+		"| Cache objects | 1, 51 bytes (51 B) |",
+		"| — NARs | 0, 0 bytes (0 B) |",
+		"| — narinfos | 0, 0 bytes (0 B) |",
+		"| — roots files | 0, 0 bytes (0 B) |",
+		"| — locks | 0, 0 bytes (0 B) |",
+		"| — trash | 0, 0 bytes (0 B) |",
+		"| — other | 1, 51 bytes (51 B) |",
 		"| Roots kept | 0, in 0 roots files |",
 		"| Paths marked | 0 |",
 		"| Would remove to `trash/` | 0, 0 bytes |",

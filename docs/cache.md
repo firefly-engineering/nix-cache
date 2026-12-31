@@ -61,10 +61,17 @@ Manual dispatch accepts three inputs:
 
 ### Reading a report
 
-Each run writes its report to the job log and a summary to the workflow's job summary:
+Each run writes its report to the job log and a summary to the workflow's job summary. This is
+where to read the cache's size, week after week: the public hostname does not list, and no bucket
+token sits on a developer's machine.
 
 - **Mode, retention and grace**: the heading says `Sweep (dry run)` when `--dry-run` was passed,
   and `Sweep` when the run may remove objects to `trash/`.
+- **Cache objects**: total objects and bytes the sweep saw in the cache before removing anything,
+  followed by the breakdown by kind (`NARs`, `narinfos`, `roots files`, `locks`, `trash`, and
+  `other`), each with exact bytes and a human-readable figure (for example `18.4 GiB`). `trash`
+  is shown apart from live NARs and narinfos; objects there are still billed until the 7-day
+  lifecycle rule deletes them.
 - **Roots kept**: distinct roots across the kept roots files (`roots kept: <R>, in <F> roots files`).
 - **Paths marked**: store paths in the cache reached from those kept roots.
 - **Removed / would remove to `trash/`**: count and total bytes of objects moved to `trash/` (or

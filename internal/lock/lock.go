@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	sweepKey   = "locks/sweep"
-	pushPrefix = "locks/push/"
+	sweepKey   = storage.LocksPrefix + "sweep"
+	pushPrefix = storage.LocksPrefix + "push/"
 
 	// poll is the time between two looks at a lock that is waited for.
 	poll = 10 * time.Second
@@ -72,6 +72,9 @@ type Lock struct {
 	// content is the holder's line, then a line no other lock has.
 	content string
 }
+
+// Key is the key of this lock in the storage.
+func (k *Lock) Key() string { return k.key }
 
 // Sweep takes the lock of a sweep, then waits for the running pushes to end. It removes the locks
 // of pushes that are stale. It fails with a *HeldError at once when another sweep holds the lock,
