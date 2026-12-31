@@ -22,9 +22,9 @@ Organisation secrets of firefly-engineering, each visible only to the repositori
 
 | Secret | Holds | Visible to |
 |---|---|---|
-| `NIX_CACHE_PUSH_ACCESS_KEY_ID` | the push token's id | `nix-cache`, `toolbox` |
-| `NIX_CACHE_PUSH_SECRET_ACCESS_KEY` | the push token's secret | `nix-cache`, `toolbox` |
-| `NIX_CACHE_SIGNING_KEY` | the secret half of the signing key | `nix-cache`, `toolbox` |
+| `NIX_CACHE_PUSH_ACCESS_KEY_ID` | the push token's id | `nix-cache`, `quartermaster`, `toolbox` |
+| `NIX_CACHE_PUSH_SECRET_ACCESS_KEY` | the push token's secret | `nix-cache`, `quartermaster`, `toolbox` |
+| `NIX_CACHE_SIGNING_KEY` | the secret half of the signing key | `nix-cache`, `quartermaster`, `toolbox` |
 | `NIX_CACHE_SWEEP_ACCESS_KEY_ID` | the sweep token's id | `nix-cache` |
 | `NIX_CACHE_SWEEP_SECRET_ACCESS_KEY` | the sweep token's secret | `nix-cache` |
 
