@@ -104,6 +104,9 @@ func checkHeld(t *testing.T, err error, key, holder string, stale bool) {
 func TestOneSweepAtATime(t *testing.T) {
 	bubble(t, func(t *testing.T, c cache) {
 		first := must(t)(locks(t, c, "first", 0).Sweep(t.Context(), false))
+		if first.Key() != "locks/sweep" {
+			t.Errorf("Key = %q, want locks/sweep", first.Key())
+		}
 		c.check(t, "locks/sweep")
 		start := time.Now()
 		_, err := locks(t, c, "second", time.Hour).Sweep(t.Context(), true)

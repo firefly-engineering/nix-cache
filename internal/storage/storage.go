@@ -9,6 +9,9 @@ import (
 // RootsPrefix starts the key of every roots file of a cache: a push writes them, a sweep reads them.
 const RootsPrefix = "roots/"
 
+// LocksPrefix starts the key of every lock of a cache.
+const LocksPrefix = "locks/"
+
 // Object is one stored object, without its content.
 type Object struct {
 	Key     string
@@ -20,8 +23,6 @@ type Object struct {
 type Storage interface {
 	// List returns the objects whose key starts with prefix, sorted by key.
 	List(ctx context.Context, prefix string) ([]Object, error)
-	// ListTop returns the objects whose key has no slash, sorted by key, without listing the others.
-	ListTop(ctx context.Context) ([]Object, error)
 	// Read returns an object's content, or an error that is fs.ErrNotExist when there is none.
 	Read(ctx context.Context, key string) ([]byte, error)
 	// Write creates an object or replaces it. A reader sees all of the content or none.

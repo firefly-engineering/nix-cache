@@ -192,28 +192,6 @@ func TestS3MissingBucketIsNotAMissingObject(t *testing.T) {
 	}
 }
 
-func TestListTopLeavesOutWhatIsUnderAPrefix(t *testing.T) {
-	t.Parallel()
-	onEach(t, func(t *testing.T, st storage.Storage, _ func() time.Time) {
-		for _, key := range []string{"nar/a.nar", "trash/x.narinfo", "trash/nar/a.nar", "y.narinfo", "x.narinfo"} {
-			if err := st.Write(t.Context(), key, []byte(key)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		objects, err := st.ListTop(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		var keys []string
-		for _, o := range objects {
-			keys = append(keys, o.Key)
-		}
-		if want := []string{"x.narinfo", "y.narinfo"}; !slices.Equal(keys, want) {
-			t.Errorf("ListTop = %q, want %q", keys, want)
-		}
-	})
-}
-
 func TestCopyIsANewObject(t *testing.T) {
 	t.Parallel()
 	const from = "roots/o/r/feature/a b+c%2F/c-job" // a ref may hold what a URL escapes

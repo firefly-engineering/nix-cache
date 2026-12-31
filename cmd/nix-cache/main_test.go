@@ -215,6 +215,100 @@ func TestSweepEmptyCacheWithOnlyNixCacheInfo(t *testing.T) {
 	}
 }
 
+func TestSweepHoldingsReport(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	writeFile := func(key, data string, age time.Duration) {
+		t.Helper()
+		full := filepath.Join(c.Dir, filepath.FromSlash(key))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.AgeObject(key, age)
+	}
+
+	const (
+		liveHash = "00000000000000000000000000000001"
+		deadHash = "00000000000000000000000000000002"
+		livePath = "/nix/store/" + liveHash + "-live"
+		deadPath = "/nix/store/" + deadHash + "-dead"
+	)
+	writeFile(liveHash+".narinfo", "StorePath: "+livePath+"\nURL: nar/live.nar.xz\nReferences:\n", 10*day)
+	writeFile(deadHash+".narinfo", "StorePath: "+deadPath+"\nURL: nar/dead.nar.xz\nReferences:\n", 10*day)
+	writeFile("nar/live.nar.xz", strings.Repeat("L", 2048), 10*day)
+	writeFile("nar/dead.nar.xz", strings.Repeat("D", 1024), 10*day)
+	writeFile("roots/o/r/main/1-job", livePath+"\n", day)
+	writeFile("trash/old.narinfo", "old-narinfo", 10*day)
+	writeFile("trash/nar/old.nar.xz", strings.Repeat("T", 1536), 10*day)
+	writeFile("nix-cache-info", "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 41\n", 10*day)
+
+	status, dry, note := sweepCache(t, c, "--dry-run", c.Dir)
+	if status != 0 || !strings.Contains(note, "dry run") {
+		t.Fatalf("dry run: status %d, stderr %q", status, note)
+	}
+	for _, want := range []string{
+		"cache objects: 8, 4905 bytes (4.8 KiB)\n",
+		"  NARs: 2, 3072 bytes (3.0 KiB)\n",
+		"  narinfos: 2, 186 bytes (186 B)\n",
+		"  roots files: 1, 49 bytes (49 B)\n",
+		"  locks: 0, 0 bytes (0 B)\n",
+		"  trash: 2, 1547 bytes (1.5 KiB)\n",
+		"  other: 1, 51 bytes (51 B)\n",
+		"roots kept: 1, in 1 roots files\n",
+		"paths marked: 1\n",
+		"objects removed to trash/: 2, 1117 bytes\n",
+		"missing references: 0\n",
+	} {
+		if !strings.Contains(dry, want) {
+			t.Errorf("dry report lacks %q:\n%s", want, dry)
+		}
+	}
+
+	// Real locked sweep prints the exact same report (its own locks/sweep is excluded).
+	status, real, note := sweepCache(t, c, c.Dir)
+	if status != 0 || note != "" {
+		t.Fatalf("real sweep: status %d, stderr %q", status, note)
+	}
+	if real != dry {
+		t.Errorf("real report:\n%s\ndiffers from dry report:\n%s", real, dry)
+	}
+
+	// A dry run over a cache with existing locks reports them under locks:.
+	writeFile("locks/push/7", "someone\nrand\n", time.Hour)
+	status, withLock, _ := sweepCache(t, c, "--dry-run", c.Dir)
+	if status != 0 {
+		t.Fatalf("dry run with lock: status %d", status)
+	}
+	if want := "  locks: 1, 13 bytes (13 B)\n"; !strings.Contains(withLock, want) {
+		t.Errorf("report with lock lacks %q:\n%s", want, withLock)
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		n    int64
+		want string
+	}{
+		{0, "0 B"},
+		{1, "1 B"},
+		{1023, "1023 B"},
+		{1024, "1.0 KiB"},
+		{1536, "1.5 KiB"},
+		{1024*1024 - 100, "1023.9 KiB"},
+		{1024*1024 - 1, "1.0 MiB"},
+		{19756849562, "18.4 GiB"},
+		{1 << 40, "1.0 TiB"},
+	} {
+		if got := humanBytes(tc.n); got != tc.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", tc.n, got, tc.want)
+		}
+	}
+}
+
 func TestSweepAges(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

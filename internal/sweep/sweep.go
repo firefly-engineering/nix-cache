@@ -26,11 +26,44 @@ type Options struct {
 	DryRun bool
 	// DeleteUnrooted lets a sweep remove narinfos even when no path is marked.
 	DeleteUnrooted bool
+	// OwnLock is the key of the lock the caller holds for this sweep, if any. It is left out of
+	// Report.Holdings so a locked sweep reports the same cache as a dry run.
+	OwnLock string
 }
 
 // ErrUnrooted is returned when no path is marked and a sweep would remove at least one narinfo,
 // unless Options.DeleteUnrooted is set.
 var ErrUnrooted = errors.New("no path is marked")
+
+// Tally is the count and size in bytes of a group of objects.
+type Tally struct {
+	Objects int
+	Bytes   int64
+}
+
+func (t *Tally) add(size int64) {
+	t.Objects++
+	t.Bytes += size
+}
+
+// Holdings are the objects a sweep saw in the cache before removing anything, by kind
+// (docs/spec.md, section 4).
+type Holdings struct {
+	NARs       Tally
+	Narinfos   Tally
+	RootsFiles Tally
+	Locks      Tally
+	Trash      Tally
+	Other      Tally
+}
+
+// Total is the count and size in bytes of all objects in h.
+func (h Holdings) Total() Tally {
+	return Tally{
+		Objects: h.NARs.Objects + h.Narinfos.Objects + h.RootsFiles.Objects + h.Locks.Objects + h.Trash.Objects + h.Other.Objects,
+		Bytes:   h.NARs.Bytes + h.Narinfos.Bytes + h.RootsFiles.Bytes + h.Locks.Bytes + h.Trash.Bytes + h.Other.Bytes,
+	}
+}
 
 // Report is what a sweep did, or what a dry run would have done.
 type Report struct {
@@ -38,6 +71,8 @@ type Report struct {
 	RootsFiles, Roots int
 	// Marked is the number of paths of the cache the kept roots reach.
 	Marked int
+	// Holdings is what the sweep saw in the cache before removing anything.
+	Holdings Holdings
 	// Removed are the objects moved to the trash, in order.
 	Removed []Removed
 	// Missing are the paths a kept root or a marked path names that the cache does not have.
@@ -72,8 +107,9 @@ func (r Report) Bytes() int64 {
 	return sum
 }
 
-// TrashPrefix starts the key of every object a sweep removed; its own key follows. A sweep never looks
-// there: emptying it is for the bucket's lifecycle rule, or in a directory for a person.
+// TrashPrefix starts the key of every object a sweep removed; its own key follows. A sweep lists
+// it only to report its size, and never reads or removes anything under it: emptying it is for the
+// bucket's lifecycle rule, or in a directory for a person.
 const TrashPrefix = "trash/"
 
 // Sweep removes, among the objects older than the grace period, the narinfos no kept root reaches,
@@ -90,7 +126,7 @@ const TrashPrefix = "trash/"
 func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts Options) (Report, error) {
 	// Read before the listing, so that an object is never taken for older than it is.
 	now := clock()
-	c, err := list(ctx, st)
+	c, err := list(ctx, st, opts.OwnLock)
 	if err != nil {
 		return Report{}, fmt.Errorf("list the cache: %w", err)
 	}
@@ -109,7 +145,13 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{RootsFiles: len(kept), Roots: len(roots), Marked: len(marked), Missing: missing}
+	report := Report{
+		RootsFiles: len(kept),
+		Roots:      len(roots),
+		Marked:     len(marked),
+		Holdings:   c.holdings,
+		Missing:    missing,
+	}
 
 	expired := func(o storage.Object) bool { return now.Sub(o.Created) > opts.Grace }
 	var doomed []Removed
@@ -162,26 +204,41 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 
 const narPrefix = "nar/"
 
-// contents are the objects of a cache a sweep may remove, by kind. It leaves any other alone.
+// contents are the objects of a cache a sweep may remove, by kind, plus the holdings of every
+// object listed before removal.
 type contents struct {
 	narinfos, nars, roots []storage.Object
+	holdings              Holdings
 }
 
-func list(ctx context.Context, st storage.Storage) (c contents, err error) {
-	top, err := st.ListTop(ctx)
+func list(ctx context.Context, st storage.Storage, ownLock string) (c contents, err error) {
+	objects, err := st.List(ctx, "")
 	if err != nil {
 		return c, err
 	}
-	for _, o := range top {
-		if strings.HasSuffix(o.Key, narinfo.Suffix) {
+	for _, o := range objects {
+		if ownLock != "" && o.Key == ownLock {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(o.Key, TrashPrefix):
+			c.holdings.Trash.add(o.Size)
+		case strings.HasPrefix(o.Key, narPrefix):
+			c.nars = append(c.nars, o)
+			c.holdings.NARs.add(o.Size)
+		case strings.HasSuffix(o.Key, narinfo.Suffix) && !strings.Contains(o.Key, "/"):
 			c.narinfos = append(c.narinfos, o)
+			c.holdings.Narinfos.add(o.Size)
+		case strings.HasPrefix(o.Key, storage.RootsPrefix):
+			c.roots = append(c.roots, o)
+			c.holdings.RootsFiles.add(o.Size)
+		case strings.HasPrefix(o.Key, storage.LocksPrefix):
+			c.holdings.Locks.add(o.Size)
+		default:
+			c.holdings.Other.add(o.Size)
 		}
 	}
-	if c.nars, err = st.List(ctx, narPrefix); err != nil {
-		return c, err
-	}
-	c.roots, err = st.List(ctx, storage.RootsPrefix)
-	return c, err
+	return c, nil
 }
 
 // refJob is the (ref, job) pair a roots file belongs to: dir is the key's directory

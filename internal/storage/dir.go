@@ -41,14 +41,6 @@ const tempPrefix = ".tmp-"
 // symlink for one: to leave it out would hide objects from the caller. A file's creation time is its
 // modification time: the files of a cache are written once.
 func (d *Dir) List(ctx context.Context, prefix string) ([]Object, error) {
-	return d.list(ctx, prefix, true)
-}
-
-// ListTop implements Storage. It is as strict as List, about the top of the directory alone.
-func (d *Dir) ListTop(ctx context.Context) ([]Object, error) { return d.list(ctx, "", false) }
-
-// list walks what of the directory may hold the prefix, or only its top unless deep.
-func (d *Dir) list(ctx context.Context, prefix string, deep bool) ([]Object, error) {
 	var objects []Object
 	err := fs.WalkDir(d.root.FS(), ".", func(key string, entry fs.DirEntry, err error) error {
 		if err := errors.Join(err, ctx.Err()); err != nil {
@@ -56,7 +48,7 @@ func (d *Dir) list(ctx context.Context, prefix string, deep bool) ([]Object, err
 		}
 		if entry.IsDir() {
 			under := key + "/"
-			if key != "." && (!deep || !strings.HasPrefix(under, prefix) && !strings.HasPrefix(prefix, under)) {
+			if key != "." && !strings.HasPrefix(under, prefix) && !strings.HasPrefix(prefix, under) {
 				return fs.SkipDir
 			}
 			return nil

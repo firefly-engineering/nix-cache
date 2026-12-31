@@ -131,11 +131,19 @@ bucket, but not sign a path.
 `--dry-run` does steps 3 to 5 without removing and prints the paths and bytes it would free,
 warning if a real sweep would refuse. It takes no lock.
 
+The report's totals include what the sweep saw in the cache before removing anything, taken from
+the single listing it already makes: total objects and bytes (`cache objects`), and the same for
+each kind from section 4 (`NARs`, `narinfos`, `roots files`, `locks`, `trash`, and `other`), with
+each byte count printed as a plain integer and a human-readable figure beside it (for example
+`18.4 GiB`). A real sweep leaves its own `locks/sweep` out of those totals so it reports the same
+holdings as a dry run.
+
 The bucket's host keeps no deleted object and no earlier version of one (Cloudflare R2 has neither
 soft delete nor versioning), so the sweep keeps them itself. A lifecycle rule of the bucket deletes
 an object under `trash/` 7 days after it got there; the copy is a new object, so the days count
-from the sweep. The sweep never reads `trash/`. Until the rule acts, a person undoes a sweep by
-copying `trash/<key>` back to `<key>`. The bytes are freed, and stop being billed, only then.
+from the sweep. The sweep lists `trash/` only to count its objects and bytes, and never reads or
+removes anything under it. Until the rule acts, a person undoes a sweep by copying `trash/<key>`
+back to `<key>`. The bytes are freed, and stop being billed, only then.
 
 Defaults: retention 30 days, grace 7 days. Both are arguments.
 

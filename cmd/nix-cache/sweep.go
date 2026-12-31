@@ -97,6 +97,7 @@ func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts swe
 		return report, fmt.Errorf("nothing was swept: %w", err)
 	}
 	defer func() { err = errors.Join(err, held.Release(ctx)) }()
+	opts.OwnLock = held.Key()
 	report, err = sweep.Sweep(ctx, locks.Storage, locks.Clock, opts)
 	if errors.Is(err, sweep.ErrUnrooted) {
 		err = fmt.Errorf("%w; pass --delete-unrooted to remove them anyway", err)
@@ -117,11 +118,37 @@ func render(r sweep.Report) string {
 	for _, m := range r.Missing {
 		fmt.Fprintf(&b, "missing\t%s\tnamed by %s\n", m.Path, m.Referrer)
 	}
+	writeTally := func(label string, t sweep.Tally) {
+		fmt.Fprintf(&b, "%s: %d, %d bytes (%s)\n", label, t.Objects, t.Bytes, humanBytes(t.Bytes))
+	}
+	writeTally("cache objects", r.Holdings.Total())
+	writeTally("  NARs", r.Holdings.NARs)
+	writeTally("  narinfos", r.Holdings.Narinfos)
+	writeTally("  roots files", r.Holdings.RootsFiles)
+	writeTally("  locks", r.Holdings.Locks)
+	writeTally("  trash", r.Holdings.Trash)
+	writeTally("  other", r.Holdings.Other)
 	fmt.Fprintf(&b, "roots kept: %d, in %d roots files\n", r.Roots, r.RootsFiles)
 	fmt.Fprintf(&b, "paths marked: %d\n", r.Marked)
 	fmt.Fprintf(&b, "objects removed to %s: %d, %d bytes\n", sweep.TrashPrefix, len(r.Removed), r.Bytes())
 	fmt.Fprintf(&b, "missing references: %d\n", len(r.Missing))
 	return b.String()
+}
+
+// humanBytes formats a byte count in binary (IEC) units, to one decimal place from KiB up.
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := [...]string{"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+	val := float64(n) / unit
+	i := 0
+	for math.Round(val*10) >= unit*10 && i < len(units)-1 {
+		val /= unit
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", val, units[i])
 }
 
 // ageInto returns a flag's parser that sets age.
