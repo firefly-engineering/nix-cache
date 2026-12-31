@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/firefly-engineering/nix-cache/internal/cachetest"
 )
 
 const (
@@ -125,6 +127,7 @@ func shellQuote(s string) string {
 const cleanSweepReport = "roots kept: 3, in 2 roots files\n" +
 	"paths marked: 10\n" +
 	"objects removed to trash/: 0, 0 bytes\n" +
+	"incomplete roots files: 0\n" +
 	"missing references: 0\n"
 
 func TestSweepScriptDryRunGating(t *testing.T) {
@@ -240,6 +243,7 @@ func TestSweepScriptSummaryDryAndReal(t *testing.T) {
 		"roots kept: 5, in 2 roots files\n" +
 		"paths marked: 18\n" +
 		"objects removed to trash/: 2, 5120 bytes\n" +
+		"incomplete roots files: 0\n" +
 		"missing references: 0\n"
 
 	dry := runSweepScript(t, nil, report, "dry run: nothing is removed\n", 0)
@@ -291,6 +295,7 @@ func TestSweepScriptDryRunWarningInSummary(t *testing.T) {
 		"roots kept: 0, in 0 roots files\n" +
 		"paths marked: 0\n" +
 		"objects removed to trash/: 1, 1024 bytes\n" +
+		"incomplete roots files: 0\n" +
 		"missing references: 0\n"
 	warn := "dry run: nothing is removed\n" +
 		"nix-cache: warning: no path is marked; a real sweep would refuse without --delete-unrooted\n"
@@ -308,11 +313,12 @@ func TestSweepScriptDryRunWarningInSummary(t *testing.T) {
 
 func TestSweepScriptFailsOnMissingReferencesAfterSummary(t *testing.T) {
 	t.Parallel()
-	report := "missing\t/nix/store/lost1\tnamed by roots/o/r/main/1-job\n" +
+	report := "missing\t/nix/store/lost1\tnamed by /nix/store/parent\n" +
 		"missing\t/nix/store/lost2\tnamed by /nix/store/parent\n" +
 		"roots kept: 4, in 2 roots files\n" +
 		"paths marked: 12\n" +
 		"objects removed to trash/: 0, 0 bytes\n" +
+		"incomplete roots files: 0\n" +
 		"missing references: 2\n"
 
 	res := runSweepScript(t, nil, report, "dry run: nothing is removed\n", 0)
@@ -342,6 +348,7 @@ func TestSweepScriptFailureStillWritesSummary(t *testing.T) {
 		"roots kept: 1, in 1 roots files\n" +
 		"paths marked: 1\n" +
 		"objects removed to trash/: 1, 100 bytes\n" +
+		"incomplete roots files: 0\n" +
 		"missing references: 0\n"
 	errMsg := "nix-cache: remove nar/b.nar.xz: copy failed\n"
 
@@ -365,6 +372,7 @@ func TestSweepScriptTruncatesLargeSummaryList(t *testing.T) {
 	b.WriteString("roots kept: 1, in 1 roots files\n")
 	b.WriteString("paths marked: 1\n")
 	b.WriteString("objects removed to trash/: 205, 2050 bytes\n")
+	b.WriteString("incomplete roots files: 0\n")
 	b.WriteString("missing references: 0\n")
 
 	res := runSweepScript(t, nil, b.String(), "", 0)
@@ -412,6 +420,7 @@ func TestSweepScriptWithRealNixCacheBinary(t *testing.T) {
 		"| Roots kept | 0, in 0 roots files |",
 		"| Paths marked | 0 |",
 		"| Would remove to `trash/` | 0, 0 bytes |",
+		"| Incomplete roots files | 0 |",
 		"| Missing references | 0 |",
 	} {
 		if !strings.Contains(res.summary, want) {
@@ -420,6 +429,49 @@ func TestSweepScriptWithRealNixCacheBinary(t *testing.T) {
 	}
 	if !strings.Contains(res.stderr, "--dry-run") {
 		t.Errorf("stderr log did not show --dry-run in rendered command: %q", res.stderr)
+	}
+}
+
+// A push that never copied its roots leaves the job green; a hole under a path in the cache does not.
+func TestSweepScriptTellsAnIncompleteRootsFileFromAMissingReference(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	lost := c.Add("lost", "lost")
+	app := c.Add("app", "app", lost)
+	c.Roots("o/r/main/1-job", 2*day, app)
+	c.Roots("o/r/main/2-job", day, c.Build("never1", "never1"), c.Build("never2", "never2"))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{asProgram: "1", "NIX_CACHE_BIN": exe, "SWEEP_CACHE": c.Dir}
+	const incomplete = "incomplete\troots/o/r/main/2-job\t2 of 2 roots absent\n"
+
+	res := execSweepScript(t, env)
+	if res.status != 0 {
+		t.Errorf("status = %d with an incomplete roots file, want 0; stderr %q", res.status, res.stderr)
+	}
+	if strings.Count(res.stdout, "incomplete\t") != 1 || strings.Contains(res.stdout, "missing\t") {
+		t.Errorf("want one incomplete line and no missing one:\n%s", res.stdout)
+	}
+	for _, want := range []string{
+		"### Incomplete roots files", incomplete, "| Incomplete roots files | 1 |", "| Missing references | 0 |",
+	} {
+		if !strings.Contains(res.summary, want) {
+			t.Errorf("summary lacks %q:\n%s", want, res.summary)
+		}
+	}
+
+	c.Remove(c.NAR(lost))
+	c.Remove(c.Narinfo(lost))
+	res = execSweepScript(t, env)
+	if res.status != 1 || !strings.Contains(res.stderr, "1 missing reference") {
+		t.Errorf("status = %d with a missing reference, want 1; stderr %q", res.status, res.stderr)
+	}
+	for _, want := range []string{incomplete, "missing\t" + lost + "\tnamed by " + app + "\n"} {
+		if !strings.Contains(res.stdout, want) {
+			t.Errorf("report lacks %q:\n%s", want, res.stdout)
+		}
 	}
 }
 

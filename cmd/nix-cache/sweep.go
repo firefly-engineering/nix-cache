@@ -105,7 +105,8 @@ func lockedSweep(ctx context.Context, locks lock.Locks, breakLock bool, opts swe
 	return report, err
 }
 
-// render lays a report out: a line per object and per missing reference, then the totals.
+// render lays a report out: a line per object, per incomplete roots file and per missing reference,
+// then the totals.
 func render(r sweep.Report) string {
 	var b strings.Builder
 	for _, d := range r.Removed {
@@ -114,6 +115,9 @@ func render(r sweep.Report) string {
 			fmt.Fprintf(&b, "\t%s", d.StorePath)
 		}
 		b.WriteByte('\n')
+	}
+	for _, f := range r.Incomplete {
+		fmt.Fprintf(&b, "incomplete\t%s\t%d of %d roots absent\n", f.Key, f.Absent, f.Roots)
 	}
 	for _, m := range r.Missing {
 		fmt.Fprintf(&b, "missing\t%s\tnamed by %s\n", m.Path, m.Referrer)
@@ -131,6 +135,7 @@ func render(r sweep.Report) string {
 	fmt.Fprintf(&b, "roots kept: %d, in %d roots files\n", r.Roots, r.RootsFiles)
 	fmt.Fprintf(&b, "paths marked: %d\n", r.Marked)
 	fmt.Fprintf(&b, "objects removed to %s: %d, %d bytes\n", sweep.TrashPrefix, len(r.Removed), r.Bytes())
+	fmt.Fprintf(&b, "incomplete roots files: %d\n", len(r.Incomplete))
 	fmt.Fprintf(&b, "missing references: %d\n", len(r.Missing))
 	return b.String()
 }

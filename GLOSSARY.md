@@ -9,6 +9,12 @@ _Avoid_: upload, publish.
 
 **Roots file**: the list of roots of one push, kept in the cache.
 
+**Incomplete roots file**: a roots file that lists no root, or a root with no narinfo in the cache:
+what a failed or cancelled push leaves.
+
+**Missing reference**: a path with no narinfo in the cache that a path reached from the kept roots
+references: damage. An absent root is one only if such a path references it.
+
 **Sweep**: one run of the garbage collection: it removes what no kept root reaches.
 _Avoid_: GC run, cleanup.
 

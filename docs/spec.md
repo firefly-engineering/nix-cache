@@ -120,7 +120,15 @@ bucket, but not sign a path.
    stopped partway since may have left a hole in it, which the next push of the root fills). Files of one
    ref and job with the same creation time are treated alike.
 4. Mark: follow `References` from the kept roots through the narinfos. A reference whose narinfo
-   is missing is reported, never fatal.
+   is missing is reported, never fatal to the sweep; the scheduled workflow fails its job for it,
+   as the cache is damaged.
+
+   A kept roots file that is not complete is no damage, but what a failed or cancelled push leaves.
+   The report has one line for it, with its key and how many of its roots are absent, and counts it
+   in `incomplete roots files`; it does not fail the job. Its roots that are in the cache are kept
+   like any other. An absent root is a missing reference only if a marked path names it too. A root
+   whose narinfo was lost after a complete push looks the same as one never copied, and is reported
+   the same way.
 5. Remove, among objects older than the grace period: every narinfo not marked, then every NAR
    that no remaining narinfo names, then every roots file not kept. If no path was marked and at
    least one narinfo would be removed, refuse and remove nothing unless `--delete-unrooted` is
@@ -153,7 +161,7 @@ What can still go wrong, and what covers it:
 |---|---|
 | A sweep deletes what a concurrent push skipped as present | the two locks |
 | A sweep runs against a bucket whose roots are missing or empty | it refuses to delete narinfos when no path is marked, unless `--delete-unrooted` is given |
-| A failed push leaves a roots file whose roots are missing from the cache | each run attempt writes its own roots key, and the sweep also keeps the newest complete roots file of the ref and job |
+| A failed push leaves a roots file whose roots are missing from the cache | each run attempt writes its own roots key, and the sweep also keeps the newest complete roots file of the ref and job; it reports the incomplete one apart from missing references, and the job does not fail |
 | A wrong sweep | removed objects stay under `trash/` for 7 days, and are copied back by hand |
 | A client remembers a deleted path (Nix caches a narinfo lookup for up to 30 days) and fails to fetch it | it builds locally with `fallback = true`; retention keeps this to paths nobody has built for a month |
 
