@@ -77,16 +77,19 @@ token sits on a developer's machine.
 - **Removed / would remove to `trash/`**: count and total bytes of objects moved to `trash/` (or
   that a real sweep would move). Bytes stop being billed 7 days later, when the bucket's lifecycle
   rule empties `trash/`.
-- **Missing references**: paths named by a kept roots file or by a marked path's `References` whose
-  `.narinfo` is absent from the cache. The sweep still completes, and the workflow fails the job
-  afterward so missing references are seen.
+- **Incomplete roots files**: kept roots files that list no root, or a root whose `.narinfo` is
+  absent from the cache: what a failed or cancelled push leaves. They do not fail the job.
+- **Missing references**: paths named by a marked path's `References` whose `.narinfo` is absent
+  from the cache. The sweep still completes, and the workflow fails the job afterward so missing
+  references are seen.
 
 In the job log (and up to 200 lines in the job summary):
 
 - `remove <bytes> <key> [<store path>]`: an object removed to `trash/<key>` (or that a dry run
   would remove). Narinfos include their store path.
-- `missing <store path> named by <referrer>`: each missing reference and the roots file or store
-  path that named it.
+- `incomplete <key> <absent> of <roots> roots absent`: each incomplete roots file.
+- `missing <store path> named by <referrer>`: each missing reference and the store path that named
+  it.
 
 If a dry run marks zero paths while narinfos would be removed, the summary shows a warning that a
 real sweep would refuse without `--delete-unrooted`. The workflow never passes `--delete-unrooted`.

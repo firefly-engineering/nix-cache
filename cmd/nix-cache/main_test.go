@@ -95,11 +95,12 @@ func TestSweep(t *testing.T) {
 	}
 	for _, want := range []string{
 		dead, info, nar,
-		"missing\t" + lost + "\tnamed by roots/o/r/main/1-job\n",
+		"incomplete\troots/o/r/main/1-job\t1 of 2 roots absent\n",
 		"roots kept: 2, in 1 roots files\n",
 		"paths marked: 1\n",
 		"objects removed to trash/: 2, ",
-		"missing references: 1\n",
+		"incomplete roots files: 1\n",
+		"missing references: 0\n",
 	} {
 		if !strings.Contains(dry, want) {
 			t.Errorf("the report lacks %q:\n%s", want, dry)
@@ -260,6 +261,7 @@ func TestSweepHoldingsReport(t *testing.T) {
 		"roots kept: 1, in 1 roots files\n",
 		"paths marked: 1\n",
 		"objects removed to trash/: 2, 1117 bytes\n",
+		"incomplete roots files: 0\n",
 		"missing references: 0\n",
 	} {
 		if !strings.Contains(dry, want) {

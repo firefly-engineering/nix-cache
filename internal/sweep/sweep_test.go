@@ -127,6 +127,14 @@ func removedKeys(r sweep.Report) []string {
 	return keys
 }
 
+// checkIncomplete checks which roots files a report calls incomplete.
+func checkIncomplete(t *testing.T, r sweep.Report, want ...sweep.Incomplete) {
+	t.Helper()
+	if !slices.Equal(r.Incomplete, want) {
+		t.Errorf("Incomplete = %+v, want %+v", r.Incomplete, want)
+	}
+}
+
 func TestUnreachableGoesAndSharedDependencyStays(t *testing.T) {
 	t.Parallel()
 	c := cachetest.New(t)
@@ -310,9 +318,9 @@ func TestFailedPushDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
 	if got := removedKeys(report); !slices.Equal(got, want) {
 		t.Errorf("removed %q, want %q", got, want)
 	}
-	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/3.3.1-job"}}
-	if !reflect.DeepEqual(report.Missing, wantMissing) {
-		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/3.3.1-job", Roots: 2, Absent: 1})
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %+v, want none", report.Missing)
 	}
 	if report.RootsFiles != 2 || report.Roots != 3 || report.Marked != 3 {
 		t.Errorf("report = %+v, want 2 roots files, 3 roots, 3 marked", report)
@@ -338,6 +346,7 @@ func TestEmptyRootsFileDoesNotDisplaceLastCompleteRootsFile(t *testing.T) {
 	if report.RootsFiles != 2 || report.Roots != 1 || report.Marked != 2 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 2 roots files, 1 root, 2 marked, none missing", report)
 	}
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/2-job"})
 	c.CheckFetches(good)
 }
 
@@ -361,6 +370,7 @@ func TestLaterCompleteRootsFileAllowsOlderFilesToBeRemoved(t *testing.T) {
 	if report.RootsFiles != 1 || report.Roots != 1 || report.Marked != 1 || len(report.Missing) != 0 {
 		t.Errorf("report = %+v, want 1 roots file, 1 root, 1 marked, none missing", report)
 	}
+	checkIncomplete(t, report) // the incomplete one is not kept
 	c.CheckFetches(newer)
 }
 
@@ -381,9 +391,9 @@ func TestNoCompleteRootsFileKeepsNewest(t *testing.T) {
 	if got := removedKeys(report); !slices.Equal(got, want) {
 		t.Errorf("removed %q, want %q", got, want)
 	}
-	wantMissing := []sweep.Missing{{Path: miss2, Referrer: "roots/o/r/main/2-job"}}
-	if !reflect.DeepEqual(report.Missing, wantMissing) {
-		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/2-job", Roots: 2, Absent: 1})
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %+v, want none", report.Missing)
 	}
 	if report.RootsFiles != 1 || report.Roots != 2 || report.Marked != 1 {
 		t.Errorf("report = %+v, want 1 roots file, 2 roots, 1 marked", report)
@@ -409,9 +419,9 @@ func TestTiedCompleteRootsFilesAllStay(t *testing.T) {
 	if got := removedKeys(report); !slices.Equal(got, want) {
 		t.Errorf("removed %q, want %q", got, want)
 	}
-	wantMissing := []sweep.Missing{{Path: never, Referrer: "roots/o/r/main/4-job"}}
-	if !reflect.DeepEqual(report.Missing, wantMissing) {
-		t.Errorf("Missing = %+v, want %+v", report.Missing, wantMissing)
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/4-job", Roots: 1, Absent: 1})
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %+v, want none", report.Missing)
 	}
 	if report.RootsFiles != 3 || report.Roots != 3 || report.Marked != 2 {
 		t.Errorf("report = %+v, want 3 roots files, 3 roots, 2 marked", report)
@@ -451,15 +461,35 @@ func TestMissingReferenceIsReported(t *testing.T) {
 
 	report := run(t, c)
 	want := []sweep.Missing{
-		{Path: never, Referrer: "roots/o/r/main/1-job"},
 		{Path: lost, Referrer: app},
 	}
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/1-job", Roots: 2, Absent: 1})
 	if !reflect.DeepEqual(report.Missing, want) {
 		t.Errorf("Missing = %+v, want %+v", report.Missing, want)
 	}
 	if report.Marked != 2 || !c.Has(c.Narinfo(dep)) || c.Has(lostNAR) || c.Has(c.Narinfo(dead)) {
 		t.Errorf("the sweep did not go on past the missing references: %+v", report)
 	}
+}
+
+// A root an incomplete roots file names is still a missing reference when a path in the cache needs it,
+// whichever of the two the sweep meets first.
+func TestAbsentRootThatAPresentPathReferencesIsMissing(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+	lost := c.Add("lost", "lost")
+	app := c.Add("app", "app", lost)
+	c.Remove(c.NAR(lost))
+	c.Remove(c.Narinfo(lost))
+	c.Roots("o/r/main/1-job", 2*day, lost)
+	c.Roots("o/r/main/2-job", day, app)
+
+	report := run(t, c)
+	want := []sweep.Missing{{Path: lost, Referrer: app}}
+	if !reflect.DeepEqual(report.Missing, want) {
+		t.Errorf("Missing = %+v, want %+v", report.Missing, want)
+	}
+	checkIncomplete(t, report, sweep.Incomplete{Key: "roots/o/r/main/1-job", Roots: 1, Absent: 1})
 }
 
 func TestUnreadableStateRemovesNothing(t *testing.T) {

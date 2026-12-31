@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -75,7 +74,10 @@ type Report struct {
 	Holdings Holdings
 	// Removed are the objects moved to the trash, in order.
 	Removed []Removed
-	// Missing are the paths a kept root or a marked path names that the cache does not have.
+	// Incomplete are the kept roots files that are not complete, in the order of their keys.
+	Incomplete []Incomplete
+	// Missing are the paths a marked path names that the cache does not have. An absent root is not
+	// one of them: it makes its roots files incomplete.
 	Missing []Missing
 	// WouldRefuse is true on a dry run that a real sweep with the same options would refuse
 	// with ErrUnrooted.
@@ -91,10 +93,18 @@ type Removed struct {
 	StorePath string
 }
 
+// Incomplete is a roots file that lists no root, or a root the cache does not have: what a push that
+// failed or was cancelled leaves.
+type Incomplete struct {
+	Key string
+	// Roots is the number of distinct roots it lists, and Absent of those with no narinfo.
+	Roots, Absent int
+}
+
 // Missing is a path that is not in the cache.
 type Missing struct {
 	Path string
-	// Referrer is the first store path or roots file found to name it.
+	// Referrer is the first store path found to name it.
 	Referrer string
 }
 
@@ -150,6 +160,7 @@ func Sweep(ctx context.Context, st storage.Storage, clock func() time.Time, opts
 		Roots:      len(roots),
 		Marked:     len(marked),
 		Holdings:   c.holdings,
+		Incomplete: incompleteRootsFiles(files, kept, infos),
 		Missing:    missing,
 	}
 
@@ -263,21 +274,41 @@ type rootsFile struct {
 	roots   []string // distinct store paths in order
 }
 
+// absent returns how many of the roots of f have no narinfo in infos.
+func (f rootsFile) absent(infos map[string]narinfo.Info) int {
+	n := 0
+	for _, root := range f.roots {
+		if !hasNarinfo(infos, root) {
+			n++
+		}
+	}
+	return n
+}
+
 // complete reports whether f lists at least one root and every one has a narinfo in infos.
 func (f rootsFile) complete(infos map[string]narinfo.Info) bool {
-	if len(f.roots) == 0 {
+	return len(f.roots) > 0 && f.absent(infos) == 0
+}
+
+// hasNarinfo reports whether storePath has a narinfo in infos.
+func hasNarinfo(infos map[string]narinfo.Info, storePath string) bool {
+	key, err := narinfo.Key(storePath)
+	if err != nil {
 		return false
 	}
-	for _, root := range f.roots {
-		key, err := narinfo.Key(root)
-		if err != nil {
-			return false
-		}
-		if _, ok := infos[key]; !ok {
-			return false
+	_, ok := infos[key]
+	return ok
+}
+
+// incompleteRootsFiles returns the kept files that are not complete, in order.
+func incompleteRootsFiles(files []rootsFile, kept map[string]bool, infos map[string]narinfo.Info) []Incomplete {
+	var incomplete []Incomplete
+	for _, f := range files {
+		if kept[f.key] && !f.complete(infos) {
+			incomplete = append(incomplete, Incomplete{Key: f.key, Roots: len(f.roots), Absent: f.absent(infos)})
 		}
 	}
-	return true
+	return incomplete
 }
 
 // keptRootsFiles returns the keys of the newest roots file of each (ref, job), of the newest
@@ -329,7 +360,7 @@ func readNarinfos(ctx context.Context, st storage.Storage, objects []storage.Obj
 	return infos, nil
 }
 
-// link is a store path and what names it.
+// link is a store path and the store path that references it, if it is not a root.
 type link struct{ path, referrer string }
 
 // readRootsFiles reads and parses every roots file of the cache, one store path per line.
@@ -363,8 +394,8 @@ func readRootsFiles(ctx context.Context, st storage.Storage, objects []storage.O
 }
 
 // collectRoots returns the distinct roots the kept files list, in order.
-func collectRoots(files []rootsFile, kept map[string]bool) []link {
-	var roots []link
+func collectRoots(files []rootsFile, kept map[string]bool) []string {
+	var roots []string
 	seen := map[string]bool{}
 	for _, f := range files {
 		if !kept[f.key] {
@@ -375,18 +406,23 @@ func collectRoots(files []rootsFile, kept map[string]bool) []link {
 				continue
 			}
 			seen[root] = true
-			roots = append(roots, link{path: root, referrer: f.key})
+			roots = append(roots, root)
 		}
 	}
 	return roots
 }
 
-// mark follows the references from the roots, and returns the keys of the narinfos it reaches and
-// the paths that have none.
-func mark(roots []link, infos map[string]narinfo.Info) (marked map[string]bool, missing []Missing, err error) {
+// mark follows the references from the roots the cache has, and returns the keys of the narinfos it
+// reaches and the references that have none. An absent root is among them only if a marked path names it.
+func mark(roots []string, infos map[string]narinfo.Info) (marked map[string]bool, missing []Missing, err error) {
 	marked = map[string]bool{}
 	seen := map[string]bool{}
-	queue := slices.Clone(roots)
+	var queue []link
+	for _, root := range roots {
+		if hasNarinfo(infos, root) {
+			queue = append(queue, link{path: root})
+		}
+	}
 	for len(queue) > 0 {
 		next := queue[0]
 		queue = queue[1:]

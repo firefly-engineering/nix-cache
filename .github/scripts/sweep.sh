@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs `nix-cache sweep` for .github/workflows/sweep.yml, writes its report to the job summary,
-# and fails the job if any missing reference was found.
+# and fails the job if any missing reference was found. An incomplete roots file does not fail it.
 set -euo pipefail
 
 : "${NIX_CACHE_BIN:?NIX_CACHE_BIN is empty}"
@@ -76,10 +76,13 @@ cache_other=""
 roots_kept=""
 paths_marked=""
 objects_removed=""
+incomplete_files=""
 missing_refs=""
 removed_count=0
+incomplete_count=0
 missing_count=0
 removed_sample=()
+incomplete_sample=()
 missing_sample=()
 
 while IFS= read -r line; do
@@ -88,6 +91,12 @@ while IFS= read -r line; do
             removed_count=$((removed_count + 1))
             if [ "$removed_count" -le "$max_summary_lines" ]; then
                 removed_sample+=("$line")
+            fi
+            ;;
+        "incomplete${tab}"*)
+            incomplete_count=$((incomplete_count + 1))
+            if [ "$incomplete_count" -le "$max_summary_lines" ]; then
+                incomplete_sample+=("$line")
             fi
             ;;
         "missing${tab}"*)
@@ -125,6 +134,9 @@ while IFS= read -r line; do
             ;;
         "objects removed to "*)
             objects_removed="${line#*: }"
+            ;;
+        "incomplete roots files: "*)
+            incomplete_files="${line#incomplete roots files: }"
             ;;
         "missing references: "*)
             missing_refs="${line#missing references: }"
@@ -192,7 +204,7 @@ write_summary() {
         done
     fi
 
-    if [ -n "$cache_objects" ] || [ -n "$roots_kept" ] || [ -n "$paths_marked" ] || [ -n "$objects_removed" ] || [ -n "$missing_refs" ]; then
+    if [ -n "$cache_objects" ] || [ -n "$roots_kept" ] || [ -n "$paths_marked" ] || [ -n "$objects_removed" ] || [ -n "$incomplete_files" ] || [ -n "$missing_refs" ]; then
         echo
         echo "| Metric | Value |"
         echo "|---|---|"
@@ -208,6 +220,7 @@ write_summary() {
         echo "| Roots kept | $roots_kept |"
         echo "| Paths marked | $paths_marked |"
         echo "| $removed_label | $objects_removed |"
+        echo "| Incomplete roots files | $incomplete_files |"
         echo "| Missing references | $missing_refs |"
     fi
 
@@ -216,6 +229,13 @@ write_summary() {
         echo "### Missing references"
         echo
         write_sample "$missing_count" "${missing_sample[@]}"
+    fi
+
+    if [ "$incomplete_count" -gt 0 ]; then
+        echo
+        echo "### Incomplete roots files"
+        echo
+        write_sample "$incomplete_count" "${incomplete_sample[@]}"
     fi
 
     if [ "$removed_count" -gt 0 ]; then
