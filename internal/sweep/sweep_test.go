@@ -1047,3 +1047,63 @@ func TestHoldingsOnBucket(t *testing.T) {
 		t.Errorf("Holdings = %+v, want %+v", report.Holdings, want)
 	}
 }
+
+func TestSweepMixedCompressions(t *testing.T) {
+	t.Parallel()
+	c := cachetest.New(t)
+
+	addPath := func(hash, name, comp, ext, payload string, refs ...string) string {
+		t.Helper()
+		storePath := "/nix/store/" + hash + "-" + name
+		narKey := "nar/" + name + ext
+		writeAged(t, c, hash+".narinfo",
+			"StorePath: "+storePath+"\nURL: "+narKey+"\nCompression: "+comp+"\nReferences: "+strings.Join(refs, " ")+"\n", old)
+		writeAged(t, c, narKey, payload, old)
+		return storePath
+	}
+
+	const (
+		depXzHash   = "00000000000000000000000000000001"
+		depZstHash  = "00000000000000000000000000000002"
+		liveXzHash  = "00000000000000000000000000000003"
+		liveZstHash = "00000000000000000000000000000004"
+		deadXzHash  = "00000000000000000000000000000005"
+		deadZstHash = "00000000000000000000000000000006"
+	)
+
+	addPath(depXzHash, "dep-xz", "xz", ".nar.xz", strings.Repeat("x", 512))
+	addPath(depZstHash, "dep-zst", "zstd", ".nar.zst", strings.Repeat("z", 640))
+	liveXzPath := addPath(liveXzHash, "live-xz", "xz", ".nar.xz", strings.Repeat("X", 1024), depZstHash+"-dep-zst")
+	liveZstPath := addPath(liveZstHash, "live-zst", "zstd", ".nar.zst", strings.Repeat("Z", 1280), depXzHash+"-dep-xz")
+	deadXzPath := addPath(deadXzHash, "dead-xz", "xz", ".nar.xz", strings.Repeat("d", 300))
+	deadZstPath := addPath(deadZstHash, "dead-zst", "zstd", ".nar.zst", strings.Repeat("D", 400))
+
+	c.Roots("o/r/main/1-job", old, deadXzPath, deadZstPath)
+	c.Roots("o/r/main/2-job", day, liveXzPath, liveZstPath)
+
+	want := []string{
+		deadXzHash + ".narinfo",
+		deadZstHash + ".narinfo",
+		"nar/dead-xz.nar.xz",
+		"nar/dead-zst.nar.zst",
+		"roots/o/r/main/1-job",
+	}
+	report := run(t, c)
+	if got := removedKeys(report); !slices.Equal(got, want) {
+		t.Errorf("removed %q, want %q", got, want)
+	}
+	if report.RootsFiles != 1 || report.Roots != 2 || report.Marked != 4 || len(report.Missing) != 0 {
+		t.Errorf("report = %+v, want 1 roots file, 2 roots, 4 marked, none missing", report)
+	}
+	for _, kept := range []string{
+		depXzHash + ".narinfo", "nar/dep-xz.nar.xz",
+		depZstHash + ".narinfo", "nar/dep-zst.nar.zst",
+		liveXzHash + ".narinfo", "nar/live-xz.nar.xz",
+		liveZstHash + ".narinfo", "nar/live-zst.nar.zst",
+		"roots/o/r/main/2-job",
+	} {
+		if !c.Has(kept) {
+			t.Errorf("kept object %s is gone", kept)
+		}
+	}
+}

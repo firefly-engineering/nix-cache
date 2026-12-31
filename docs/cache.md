@@ -9,6 +9,7 @@ What exists, and what it is called. No secret value is here. Created for
 | Bucket | `nix-cache` |
 | S3 endpoint | `2ba4549d287e7a7be07d486016086399.r2.cloudflarestorage.com`, region `auto` |
 | `cache` input of the action | its default, in [`action.yml`](../action.yml): a workflow does not write it |
+| Compression | `zstd`, level 9 (in the action's default `cache` URL) |
 | Public hostname | `nix-cache.firefly.engineering` (also in [`substituter/action.yml`](../substituter/action.yml), for workflows) |
 | Public key | `nix-cache.firefly.engineering-1:1fSDm8pYmZv1D3Lh01rjH98hF1cXShcpRJwyLa2FDLQ=` (also there) |
 
@@ -43,6 +44,20 @@ Priority: 41
 ```
 
 `Priority: 41` puts the cache after `cache.nixos.org` (40): a path both have comes from there.
+
+## Compression
+
+The action's default `cache` URL sets `compression=zstd&compression-level=9` (Nix enables
+parallel compression for `zstd` by default). Nix's own default, single-threaded `xz`, took an
+hour or more on a first push of a whole `toolbox` system.
+
+On the `aarch64-linux` `lean4-mathlib` archive (6.58 GB uncompressed), `zstd -9` used roughly
+1/20 of the CPU time of `xz -6` at 1.70 GB instead of 1.32 GB (+29%). If that ratio holds across
+`toolbox`, one generation grows from about 18 GB to about 23 GB (see the storage price table in
+[spec, section 8](spec.md#8-costs)), and consumers download about 29% more.
+
+Objects already in the bucket stay compressed as they were pushed: a bucket holding both `xz`
+and `zstd` archives is valid, and sweeps handle both.
 
 ## Sweep
 
